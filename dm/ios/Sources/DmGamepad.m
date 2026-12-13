@@ -265,6 +265,9 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _full, _tap, _mobile;                     // Mobile uses the existing 3D camera and input, with its own geometry
     CALayer *_mobileIcon[B_N];                     // static SF Symbol layers; no live blur or new render passes
+    BOOL _mobileZLTapLock, _mobileZLLocked, _mobileZLShown;
+    UITouch *_mobileZLOwner;
+    NSTimeInterval _mobileZLDown;
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller or keyboard is connected (the view itself stays, for game touches)
     DmDSSkin *_dsSkin;                             // bespoke iPhone Duo DS-mode controller deck for supported games
     BOOL _padOff;                                  // a physical controller or keyboard is connected: every touch goes to the game
@@ -312,6 +315,8 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
             [(UIView *)environment setNeedsLayout];
         }];
         self.multipleTouchEnabled = YES; self.opaque = NO; self.backgroundColor = UIColor.clearColor;
+        const char *targetLock = getenv("DM_MOBILE_ZL_LOCK");
+        _mobileZLTapLock = !targetLock || strcmp(targetLock, "0") != 0; // Native-style tap/hold; Mobile only
         const char *feedback = getenv("DM_TOUCH_HAPTICS");
         if (!feedback || atoi(feedback)) {
             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -452,7 +457,10 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
 - (CGRect)corner { if (_layout.separated || _layout.folded) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }   // the rectangle the bottom-corner controls use
 - (CGFloat)u { if (_layout.separated || _layout.folded) { CGRect s = self.safe; return MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3); } return MIN(self.bounds.size.height / 430.0, 1.3); }   // 1 = 430 points tall (iPhone Pro Max landscape)
 static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPointMake(right ? CGRectGetMaxX(s) - dx : CGRectGetMinX(s) + dx, y); }
-// Mobile controls: an independent lightweight layout, shared by drawing and hit tests.
+// Mobile controls: shared drawing and hit-test geometry.
+// Native touch-control behavior adapted from cheemu21/kid-with-sword-remake,
+// dm/ios/Sources/DmGamepad.m (blob 06974a56c32d40dd0ed39f3a6d0dea03de4b0ef0).
+// MIT, Copyright (c) 2026 seedds; see the repository LICENSE. Preserve the Duo layout and host input.
 - (CGRect)mobileRect {
     CGRect r = self.safe;
     return (CGRectIsNull(r) || CGRectIsEmpty(r)) ? self.bounds : r;
@@ -531,10 +539,14 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
         if (hypot(p.x-home.x, p.y-home.y) <= R) return home;
         CGRect b = CGRectInset(self.mobileRect, R, R);
         if (CGRectIsEmpty(b)) return home;
-        CGFloat right = MAX(CGRectGetMinX(b), CGRectGetMidX(self.mobileRect)-R*.35);
-        CGFloat top = MIN(CGRectGetMaxY(b), self.dpadCenter.y+self.dpadR+R*.6);
-        return CGPointMake(MIN(right, MAX(CGRectGetMinX(b), p.x)),
-                           MIN(CGRectGetMaxY(b), MAX(top, p.y)));
+        // Keep the floating ring in its own half, with the donor's radial D-pad clearance.
+        CGFloat right = MAX(CGRectGetMinX(b), CGRectGetMidX(self.mobileRect)-R);
+        CGFloat x = MIN(right, MAX(CGRectGetMinX(b), p.x));
+        CGPoint dc = self.dpadCenter; CGFloat need = R + self.dpadR + self.mobileM*.012;
+        CGFloat dx = x - dc.x, top = CGRectGetMinY(b);
+        if (fabs(dx) < need) top = MAX(top, dc.y + sqrt(need*need-dx*dx));
+        if (top > CGRectGetMaxY(b)) return home;
+        return CGPointMake(x, MIN(CGRectGetMaxY(b), MAX(top, p.y)));
     }
     CGFloat maxDrift = R * K_STICK_DRIFT;
     CGFloat dx = p.x - home.x, dy = p.y - home.y, d = hypot(dx, dy);
@@ -554,7 +566,15 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : (_stick[0] ? _lCentre : self.stickHome); }
 - (CGFloat)stickR:(int)i { if (_mobile) return (i ? .12 : .145) * self.mobileM; return (i ? K_RSTICK_R : K_STICK_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0)) * self.u; }
 - (CGFloat)stickKnobR { if (_mobile) return .060 * self.mobileM; return K_KNOB_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0) * self.u; }
-- (BOOL)inLeftOpenArea:(CGPoint)p { CGRect b = _layout.controls; if (_mobile) return p.x < CGRectGetMidX(b) && p.y >= self.dpadCenter.y + self.dpadR; return _layout.separated && p.x < CGRectGetMidX(b); }
+- (BOOL)inLeftOpenArea:(CGPoint)p { CGRect b = _layout.controls;
+    if (_mobile) {
+        if (p.x >= CGRectGetMidX(self.mobileRect) || p.y < self.dpadCenter.y + self.dpadR) return NO;
+        // A deliberate moat keeps a touch beside the D-pad from starting the floating stick.
+        CGPoint dc = self.dpadCenter, h = self.stickHome;
+        return hypot(p.x-dc.x,p.y-dc.y) > self.dpadR * 1.65 || hypot(p.x-h.x,p.y-h.y) <= [self stickR:0];
+    }
+    return _layout.separated && p.x < CGRectGetMidX(b);
+}
 - (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
 - (CGPoint)dpadCenter {
     if (_mobile) return [self mobilePointX:.23 y:.35];
@@ -662,7 +682,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     _menu.center = self.menuCenter;
 }
 - (CGFloat)buttonDistance:(int)b point:(CGPoint)p {
-    if (_mobile) return dist(p, [self mobileCenter:b]) / MAX([self mobileRadius:b] * 1.18, 22);
+    if (_mobile) return dist(p, [self mobileCenter:b]) / MAX([self mobileRadius:b] * 1.25, 22);
     CGFloat u = self.u;
     if (isDrop(b)) return dist(p, [self dropCenter:b]) / MAX([self dropR:b] * 1.35, _layout.separated ? 22 : 0);
     if (isClick(b)) return dist(p, [self clickCenter:b]) / MAX(K_CLICK_R * u * 1.35, _layout.separated ? 22 : 0);
@@ -728,6 +748,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     for (UITouch *t in _owner) { uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff);
         if (c == C_BTN) btn |= 1ull << (v >> 8);
         else if (c == C_DPAD) dpad |= [self dpadAt:[t locationInView:self]]; }
+    if (_mobile && _mobileZLLocked) btn |= 1ull << B_ZL;
     int32_t ax[4] = {0};
     for (int i = 0; i < 2; i++) {
         CGPoint o = [self knobOffset:i]; CGFloat R = [self stickR:i], d = hypot(o.x, o.y), dz = R * K_DEAD;
@@ -735,7 +756,8 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
         CGFloat m = fmin((d - dz) / (R * K_FULL - dz), 1) / d;   // outside the dead zone: 0 rising to full at the full-tilt radius
         ax[i * 2] = (int32_t)lrint(o.x * m * 32767); ax[i * 2 + 1] = (int32_t)lrint(-o.y * m * 32767);   // host: up is positive; rounded so full tilt is exactly 32767
     }
-    BOOL changed = face != _faceBits || dpad != _dpadBits || btn != _btnBits;
+    BOOL changed = face != _faceBits || dpad != _dpadBits || btn != _btnBits || _mobileZLLocked != _mobileZLShown;
+    _mobileZLShown = _mobileZLLocked;
     uint64_t pressed = (face | dpad | btn) & ~(_faceBits | _dpadBits | _btnBits);
     unsigned gripping = (_stick[0] ? 1u : 0) | (_stick[1] ? 2u : 0);
     if (pressed || (gripping & ~_hapticSticks)) {
@@ -795,6 +817,11 @@ int front_web_touch(void);
         CGPoint p = [t locationInView:self];
         if (_layout.separated && !CGRectContainsPoint(_layout.controls, p)) { game |= [self gameBegin:t]; continue; }
         int hit = _tap ? -1 : [self btnAt:p];   // the menu button took its own touches (menuTakes)
+        if (hit == B_ZL && _mobile && _mobileZLTapLock) {
+            if (_mobileZLLocked) { _mobileZLLocked = NO; [_owner setObject:@(C_NONE) forKey:t]; continue; }
+            if (_mobileZLOwner) { [_owner setObject:@(C_NONE) forKey:t]; continue; }
+            _mobileZLOwner = t; _mobileZLDown = t.timestamp;
+        }
         if (hit >= 0) { [_owner setObject:@(C_BTN | (uint64_t)hit << 8) forKey:t]; continue; }
         if (_tap) { game |= [self gameBegin:t]; continue; }
         // diamond, D-pad, left stick: take the one with the smallest distance / grab radius, if it is <= 1
@@ -838,6 +865,11 @@ int front_web_touch(void);
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
+        if (t == _mobileZLOwner) {
+            // A short tap latches the trigger, a long press releases normally; cancellations never latch.
+            if (ended && _mobile && _mobileZLTapLock && v == (C_BTN | ((uint64_t)B_ZL << 8)) && t.timestamp - _mobileZLDown < .3) _mobileZLLocked = YES;
+            _mobileZLOwner = nil;
+        }
         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
     }
     if (game) [self pushGame];
@@ -845,7 +877,7 @@ int front_web_touch(void);
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
+- (void)reset { _mobileZLLocked = NO; _mobileZLOwner = nil; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
@@ -877,6 +909,20 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     CFRelease(f);
 }
 
+// The donor's letter-chip concept, adapted to the responsive Duo geometry.
+// Keep all content inside the touch footprint. Use separate original/system glyphs.
+static void mobileLabelChip(CATextLayer *t, CGPoint c, CGFloat r) {
+    CGFloat fs = MAX(7, r*.34);
+    CGPoint at = CGPointMake(c.x+r*.22, c.y+r*.57);
+    placeLabel(t, at, fs);
+    CGFloat len = [t.string isKindOfClass:NSString.class] ? [(NSString *)t.string length] : 1;
+    CGFloat w = MAX(fs*1.50, fs*(.76*len+.58)), h = MAX(t.frame.size.height, fs*1.25);
+    t.frame = CGRectMake(at.x-w*.5, at.y-h*.5, w, h);
+    t.backgroundColor = [UIColor colorWithWhite:.04 alpha:.88].CGColor;
+    t.borderColor = [UIColor colorWithWhite:1 alpha:.68].CGColor;
+    t.borderWidth = .8; t.cornerRadius = h*.30;
+}
+
 // Rasterize symbols only on layout; normal touch updates reuse all the layers.
 - (void)layoutMobileIcons:(CGFloat)scale {
     static NSString *const icons[B_N] = {
@@ -892,6 +938,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
         CALayer *glyph = _mobileIcon[b];
         glyph.hidden = !_mobile || b == B_LS || b == B_RS;
         _key[b].strokeColor = (_mobile ? [UIColor colorWithWhite:1 alpha:.56] : k_line).CGColor;
+        if (_label[b]) { _label[b].backgroundColor = nil; _label[b].borderWidth = 0; _label[b].cornerRadius = 0; }
         if (glyph.hidden) continue;
         CGFloat r = [self mobileRadius:b]; CGPoint c = [self mobileCenter:b];
         setPath(_key[b], circlePath(c, r));
@@ -928,7 +975,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
             }];
             glyph.contents = (__bridge id)rendered.CGImage; glyph.contentsScale = scale;
             glyph.frame = CGRectMake(c.x-size/2, c.y-size/2-(_label[b] ? r*.16 : 0), size, size);
-            if (_label[b]) placeLabel(_label[b], CGPointMake(c.x+r*.27, c.y+r*.64), MAX(7,r*.34));
+            if (_label[b]) mobileLabelChip(_label[b], c, r);
         } else if (_label[b]) {
             // Never lose a mapped input if a particular iOS release lacks an icon.
             glyph.contents = nil;
@@ -1022,7 +1069,12 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     uint64_t all = _faceBits | _dpadBits | _btnBits;
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (int b = 0; b < B_N; b++) { BOOL on = (all >> b) & 1;
-        _key[b].fillColor = (on ? k_on : k_idle).CGColor; _label[b].foregroundColor = (on ? k_textOn : k_text).CGColor; }
+        _key[b].fillColor = (on ? k_on : k_idle).CGColor;
+        _label[b].foregroundColor = (_mobile ? UIColor.whiteColor : (on ? k_textOn : k_text)).CGColor; }
+    if (_mobile) {
+        _key[B_ZL].strokeColor = (_mobileZLLocked ? [UIColor colorWithRed:.48 green:.83 blue:.92 alpha:1] : [UIColor colorWithWhite:1 alpha:.56]).CGColor;
+        _key[B_ZL].lineWidth = _mobileZLLocked ? 2.5 : 1.5;
+    } else _key[B_ZL].lineWidth = 1.5;
     CGPoint h = self.stickHome, base = [self stickCentre:0], o = [self knobOffset:0];
     CGPoint shift = CGPointMake(base.x - h.x, base.y - h.y);
     _ring.position = base;
