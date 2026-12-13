@@ -19,7 +19,7 @@ jobs:
           set -euxo pipefail
           mkdir -p out
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK" -fobjc-arc -fblocks -O2 -Wall -Wextra -dynamiclib -framework UIKit -framework QuartzCore -framework Foundation -Wl,-install_name,@rpath/HUControls.dylib experiments/livecontainer-controls/HUControls.m -o out/HUControls.dylib
+          xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK" -fobjc-arc -fblocks -O2 -Wall -Wextra -dynamiclib -framework UIKit -framework QuartzCore -framework Foundation -framework CoreGraphics -Wl,-install_name,@rpath/HUControls.dylib experiments/livecontainer-controls/HUControls.m -o out/HUControls.dylib
           file out/HUControls.dylib
           xcrun lipo -verify_arch arm64 out/HUControls.dylib
           xcrun otool -hv out/HUControls.dylib
