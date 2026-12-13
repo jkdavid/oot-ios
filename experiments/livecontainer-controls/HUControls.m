@@ -352,12 +352,12 @@ static void addEditorMenu(UIView *pad){
         UIView *current=weakPad;
         BOOL enabled=current&&active(current)&&layoutMode(current)!=2&&!objc_getAssociatedObject(current,&editorKey);
         UIAction *action=[UIAction actionWithTitle:@"Edit Layout" image:[UIImage systemImageNamed:@"slider.horizontal.3"]
-            identifier:@"org.hyruleunbound.edit-layout" discoverabilityTitle:nil
-            attributes:enabled?0:UIMenuElementAttributesDisabled state:UIMenuElementStateOff handler:^(UIAction *a){
+            identifier:@"org.hyruleunbound.edit-layout" handler:^(UIAction *a){
                 (void)a;
                 // Let UIKit close the context menu before showing the editor.
                 dispatch_async(dispatch_get_main_queue(),^{UIView *target=weakPad;if(target)openEditor(target);});
             }];
+        if(!enabled)action.attributes=UIMenuElementAttributesDisabled;
         completion(@[action]);
     }];
     UIMenu *section=[UIMenu menuWithTitle:@"" image:nil identifier:sectionID options:UIMenuOptionsDisplayInline children:@[deferred]];
