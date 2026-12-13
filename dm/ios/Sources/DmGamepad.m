@@ -1,5 +1,5 @@
 // Virtual gamepad (Nintendo button positions), physical controllers and keyboards (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
-//   Two layouts, three in handheld mode, picked in the in-game menu (GameMenu.swift); the choice is kept in NSUserDefaults (each game is its own app, so per game); the first launch uses the game profile's pad_layout (DM_GAME_PAD_LAYOUT).
+//   Standard and optional Mobile layouts, picked in the in-game menu (GameMenu.swift); the choice is kept in NSUserDefaults (each game is its own app, so per game); the first launch uses the game profile's pad_layout (DM_GAME_PAD_LAYOUT).
 //   The menu button starts at the top centre and can be dragged within the safe area (saved per game; dropping near top centre snaps back to default). DM_MENU_BUTTON selects its idle behaviour (startup-only):
 //     dim (default) dims to 25% after three idle seconds and brightens when touched; fade hides to 0% after three idle seconds until any touch reveals it (without opening the menu); off hides it completely.
 //   Tap (touch): no control but the menu button, every other touch goes to the game's local touch viewport; offered only while the game is in handheld mode, the only one in which it reads the touch screen (Balatro, played by touch).
@@ -216,7 +216,7 @@ static const NSTimeInterval K_MENU_SHOWN = 3;       // seconds at full opacity b
 static const CGFloat K_MENU_IDLE_ALPHA = 0.25;      // idle opacity in Dimmed mode
 typedef NS_ENUM(NSInteger, DmMenuMode) { DmMenuModeDim = 0, DmMenuModeFade = 1, DmMenuModeOff = 2 };
 static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down (L3 / R3 only in the 3D layout)
-static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
+static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 0 = 2D, 1 = 3D, 2 = Tap, 3 = Mobile
 static NSString *const k_menu_position_key = @"DmMenuPosition";
 int dm_opmode(void);   // hle_oe.c: 0 = handheld
 
@@ -263,7 +263,8 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
-    BOOL _full, _tap;                              // the 3D layout / the Tap layout is current
+    BOOL _full, _tap, _mobile;                     // Mobile uses the existing 3D camera and input, with its own geometry
+    CALayer *_mobileIcon[B_N];                     // static SF Symbol layers; no live blur or new render passes
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller or keyboard is connected (the view itself stays, for game touches)
     DmDSSkin *_dsSkin;                             // bespoke iPhone Duo DS-mode controller deck for supported games
     BOOL _padOff;                                  // a physical controller or keyboard is connected: every touch goes to the game
@@ -334,6 +335,8 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
         static NSString *const names[B_N] = {@"A", @"B", @"X", @"Y", @"L3", @"R3", @"L", @"R", @"ZL", @"ZR", @"+", @"−"};
         for (int b = 0; b < B_N; b++) {
             _key[b] = shape(_controls);
+            _mobileIcon[b] = [CALayer layer]; _mobileIcon[b].hidden = YES;
+            [_controls addSublayer:_mobileIcon[b]];
             if (names[b]) _label[b] = label(_key[b], names[b]);   // the D-pad arms carry no label
         }
         _menu = [DmMenuButton buttonWithType:UIButtonTypeCustom];
@@ -363,7 +366,7 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
         if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
-        _full = l == 1; _tap = l == 2;
+        _mobile = l == 3; _full = l == 1 || _mobile; _tap = l == 2;
         [self applyLayout];
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidConnectNotification object:nil];
@@ -392,21 +395,24 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
 }
 - (void)applyLayout {   // show / hide the controls for the current layout
     [CATransaction begin]; [CATransaction setDisableActions:YES];
-    for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (fullOnly(b) && !_full);
+    for (int b = 0; b < B_N; b++) {
+        _key[b].hidden = _tap || (fullOnly(b) && !_full) || (_mobile && (b == B_LS || b == B_RS));
+        _mobileIcon[b].hidden = !_mobile || _key[b].hidden;
+    }
     _ring.hidden = _knob.hidden = _tap;
     [CATransaction commit];
 }
-- (int)padLayout { return _tap ? 2 : _full ? 1 : 0; }
+- (int)padLayout { return _mobile ? 3 : _tap ? 2 : _full ? 1 : 0; }
 - (void)setPadLayout:(int)l {   // the in-game menu's pick: release every touch first (no key stays held), save, lay out again
     if (l == 2 && dm_opmode() != 0) l = 0;
     [self reset];
-    _full = l == 1; _tap = l == 2;
+    _mobile = l == 3; _full = l == 1 || _mobile; _tap = l == 2;
     [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:k_layout_key];
     [self applyLayout]; [self setNeedsLayout];
 }
 - (void)opmodeChanged {   // docked: the Tap layout goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
     if (!_tap || dm_opmode() == 0) return;
-    [self reset]; _tap = NO; _full = NO; [self applyLayout]; [self setNeedsLayout];
+    [self reset]; _tap = NO; _full = NO; _mobile = NO; [self applyLayout]; [self setNeedsLayout];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
     [super willMoveToSuperview:newSuperview];
@@ -446,6 +452,49 @@ static DmDSSkin *dm_ds_skin_for_game(void) {
 - (CGRect)corner { if (_layout.separated || _layout.folded) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }   // the rectangle the bottom-corner controls use
 - (CGFloat)u { if (_layout.separated || _layout.folded) { CGRect s = self.safe; return MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3); } return MIN(self.bounds.size.height / 430.0, 1.3); }   // 1 = 430 points tall (iPhone Pro Max landscape)
 static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPointMake(right ? CGRectGetMaxX(s) - dx : CGRectGetMinX(s) + dx, y); }
+// Mobile controls: an independent lightweight layout, shared by drawing and hit tests.
+- (CGRect)mobileRect {
+    CGRect r = self.safe;
+    return (CGRectIsNull(r) || CGRectIsEmpty(r)) ? self.bounds : r;
+}
+- (CGFloat)mobileM { CGRect r = self.mobileRect; return MAX(1, MIN(r.size.width, r.size.height)); }
+- (CGPoint)mobilePointX:(CGFloat)x y:(CGFloat)y {
+    CGRect r = self.mobileRect;
+    return CGPointMake(CGRectGetMinX(r) + x * r.size.width, CGRectGetMinY(r) + y * r.size.height);
+}
+- (CGFloat)mobileRadius:(int)b {
+    CGFloat m = self.mobileM;
+    switch (b) {
+        case B_Y: return .078 * m;
+        case B_A: return .061 * m;
+        case B_B: return .052 * m;
+        case B_X: return .053 * m;
+        case B_R: case B_ZL: case B_ZR: return .049 * m;
+        case B_L: return .045 * m;
+        case B_PLUS: case B_MINUS: return .041 * m;
+        default: return .036 * m;
+    }
+}
+- (CGPoint)mobileCenter:(int)b {
+    CGPoint d = [self mobilePointX:.23 y:.35]; CGFloat n = self.mobileM * .075;
+    switch (b) {
+        case B_UP: return CGPointMake(d.x, d.y - n);
+        case B_DOWN: return CGPointMake(d.x, d.y + n);
+        case B_LEFT: return CGPointMake(d.x - n, d.y);
+        case B_RIGHT: return CGPointMake(d.x + n, d.y);
+        case B_PLUS: return [self mobilePointX:.10 y:.10];
+        case B_MINUS: return [self mobilePointX:.91 y:.10];
+        case B_L: return [self mobilePointX:.76 y:.29];
+        case B_R: return [self mobilePointX:.91 y:.30];
+        case B_ZL: return [self mobilePointX:.76 y:.44];
+        case B_X: return [self mobilePointX:.91 y:.47];
+        case B_ZR: return [self mobilePointX:.64 y:.57];
+        case B_A: return [self mobilePointX:.68 y:.78];
+        case B_Y: return [self mobilePointX:.84 y:.73];
+        case B_B: return [self mobilePointX:.94 y:.90];
+        default: return CGPointZero;
+    }
+}
 - (BOOL)portraitControls { return !_dsSkin && _layout.separated && self.bounds.size.height > self.bounds.size.width; }
 - (CGPoint)portraitThumbCenter:(BOOL)right {
     CGRect s = self.safe;
@@ -464,6 +513,7 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
 - (CGPoint)facePos:(int)b { CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
     switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); } }
 - (CGPoint)stickHome {
+    if (_mobile) return [self mobilePointX:.23 y:.73];
     if (self.portraitControls) {
         CGPoint p = [self portraitThumbCenter:NO];
         if (_full) p.x -= self.dpadR + 6 * self.u;
@@ -477,6 +527,15 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
 - (CGPoint)clampedLeftCenterForPoint:(CGPoint)p {
     CGPoint home = self.stickHome;
     CGFloat R = [self stickR:0];
+    if (_mobile) {
+        if (hypot(p.x-home.x, p.y-home.y) <= R) return home;
+        CGRect b = CGRectInset(self.mobileRect, R, R);
+        if (CGRectIsEmpty(b)) return home;
+        CGFloat right = MAX(CGRectGetMinX(b), CGRectGetMidX(self.mobileRect)-R*.35);
+        CGFloat top = MIN(CGRectGetMaxY(b), self.dpadCenter.y+self.dpadR+R*.6);
+        return CGPointMake(MIN(right, MAX(CGRectGetMinX(b), p.x)),
+                           MIN(CGRectGetMaxY(b), MAX(top, p.y)));
+    }
     CGFloat maxDrift = R * K_STICK_DRIFT;
     CGFloat dx = p.x - home.x, dy = p.y - home.y, d = hypot(dx, dy);
     if (d > maxDrift && d > 0.001) { dx *= maxDrift / d; dy *= maxDrift / d; }
@@ -493,11 +552,12 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
     return c;
 }
 - (CGPoint)stickCentre:(int)i { return i ? _rCentre : (_stick[0] ? _lCentre : self.stickHome); }
-- (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0)) * self.u; }
-- (CGFloat)stickKnobR { return K_KNOB_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0) * self.u; }
-- (BOOL)inLeftOpenArea:(CGPoint)p { CGRect b = _layout.controls; return _layout.separated && p.x < CGRectGetMidX(b); }
+- (CGFloat)stickR:(int)i { if (_mobile) return (i ? .12 : .145) * self.mobileM; return (i ? K_RSTICK_R : K_STICK_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0)) * self.u; }
+- (CGFloat)stickKnobR { if (_mobile) return .060 * self.mobileM; return K_KNOB_R * (_layout.folded ? K_FOLDED_STICK_SCALE : 1.0) * self.u; }
+- (BOOL)inLeftOpenArea:(CGPoint)p { CGRect b = _layout.controls; if (_mobile) return p.x < CGRectGetMidX(b) && p.y >= self.dpadCenter.y + self.dpadR; return _layout.separated && p.x < CGRectGetMidX(b); }
 - (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
 - (CGPoint)dpadCenter {
+    if (_mobile) return [self mobilePointX:.23 y:.35];
     if (self.portraitControls) {
         CGPoint p = [self portraitThumbCenter:NO];
         p.x += [self stickR:0] + 6 * self.u;
@@ -507,7 +567,7 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
     CGFloat lx = _layout.folded ? K_FOLDED_LOW_X : K_LOW_X;
     return side(s, 0, lx * u, CGRectGetMaxY(s) - K_LOW_Y * u);
 }
-- (CGFloat)dpadR { return K_DPAD_R * self.u; }
+- (CGFloat)dpadR { return _mobile ? .115 * self.mobileM : K_DPAD_R * self.u; }
 static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
 static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
 - (CGPoint)dropCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
@@ -519,12 +579,13 @@ static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
 - (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u, h = K_PILL_H * u;
     CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0));   // − on the left, + on the right
     return CGRectMake(c.x - w / 2, c.y - h / 2, w, h); }
-- (CGPoint)defaultMenuCenter { CGRect s = self.safe; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(K_PILL_Y * self.u, _layout.separated ? 14 : 0)); }
-- (CGFloat)menuHitRadius { return MAX(K_MENU_R * self.u * 1.6, 22); }
+- (CGPoint)defaultMenuCenter { if (_mobile) return [self mobilePointX:.79 y:.10]; CGRect s = self.safe; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(K_PILL_Y * self.u, _layout.separated ? 14 : 0)); }
+- (CGFloat)menuDrawRadius { return _mobile ? .041 * self.mobileM : K_MENU_R * self.u; }
+- (CGFloat)menuHitRadius { return MAX(self.menuDrawRadius * (_mobile ? 1.35 : 1.6), 22); }
 - (CGRect)menuTravelArea {   // inset by the drawn button radius so the gear stays inside safe and top-centre remains reachable
     CGRect safe = self.safe;
     if (CGRectIsNull(safe) || CGRectIsEmpty(safe)) return CGRectZero;
-    CGFloat margin = MIN(K_MENU_R * self.u, MIN(safe.size.width, safe.size.height) / 2);
+    CGFloat margin = MIN(self.menuDrawRadius, MIN(safe.size.width, safe.size.height) / 2);
     return CGRectInset(safe, margin, margin);
 }
 
@@ -536,6 +597,16 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
 }
 - (BOOL)menuPositionLeavesControlsFree:(CGPoint)p {   // keep the gear's hit area off every visible control's footprint
     if (_tap || _padOff) return YES;
+    if (_mobile) {
+        CGFloat hr = self.menuHitRadius;
+        if (dist(p, self.stickHome) <= [self stickR:0] + hr) return NO;
+        if (dist(p, self.dpadCenter) <= self.dpadR + hr) return NO;
+        for (int b = 0; b < B_LEFT; b++) {
+            if (b == B_LS || b == B_RS) continue;
+            if (dist(p, [self mobileCenter:b]) <= [self mobileRadius:b] + hr) return NO;
+        }
+        return YES;
+    }
     CGFloat u = self.u, mr = K_MENU_R * u, hr = self.menuHitRadius;
     if (dist(p, self.stickHome) <= [self stickR:0] + hr) return NO;
     if (_full && dist(p, self.dpadCenter) <= self.dpadR + hr) return NO;
@@ -591,6 +662,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     _menu.center = self.menuCenter;
 }
 - (CGFloat)buttonDistance:(int)b point:(CGPoint)p {
+    if (_mobile) return dist(p, [self mobileCenter:b]) / MAX([self mobileRadius:b] * 1.18, 22);
     CGFloat u = self.u;
     if (isDrop(b)) return dist(p, [self dropCenter:b]) / MAX([self dropR:b] * 1.35, _layout.separated ? 22 : 0);
     if (isClick(b)) return dist(p, [self clickCenter:b]) / MAX(K_CLICK_R * u * 1.35, _layout.separated ? 22 : 0);
@@ -601,6 +673,14 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
 }
 - (int)btnAt:(CGPoint)p {   // Locked at touch-down; nearest normalized target wins overlapping separated-layout hits.
     int best = -1; CGFloat distance = 1;
+    if (_mobile) {
+        for (int b = 0; b < B_LEFT; b++) {
+            if (b == B_LS || b == B_RS) continue;
+            CGFloat d = [self buttonDistance:b point:p];
+            if (d <= distance) { best = b; distance = d; }
+        }
+        return best;
+    }
     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
         if (fullOnly(b) && !_full) continue;
         CGFloat d = [self buttonDistance:b point:p];
@@ -694,7 +774,7 @@ int front_web_touch(void);
     if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
     if (_tap) return NO;
     if ([self btnAt:p] >= 0) return YES;
-    if (dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;
+    if (!_mobile && dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;
     if (_full && dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
     if (!_stick[0] && (dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0) < 1 || [self inLeftOpenArea:p])) return YES;
     return _full && !_stick[1] && [self inRightArea:p];
@@ -719,7 +799,7 @@ int front_web_touch(void);
         if (_tap) { game |= [self gameBegin:t]; continue; }
         // diamond, D-pad, left stick: take the one with the smallest distance / grab radius, if it is <= 1
         CGFloat best = 1; int kind = C_NONE, idx = 0;
-        CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; }
+        if (!_mobile) { CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; } }
         if (_full) { CGFloat d = dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0); if (d < best) { best = d; kind = C_DPAD; } }
         if (!_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; } }
         if (kind == C_NONE && !_stick[0] && [self inLeftOpenArea:p]) { kind = C_STICK; idx = 0; }
@@ -797,6 +877,67 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     CFRelease(f);
 }
 
+// Rasterize symbols only on layout; normal touch updates reuse all the layers.
+- (void)layoutMobileIcons:(CGFloat)scale {
+    static NSString *const icons[B_N] = {
+        [B_A] = @"arrow.triangle.2.circlepath", [B_B] = @"arrow.uturn.backward",
+        [B_X] = @"chevron.up.2", [B_Y] = @"bolt.fill",
+        [B_L] = @"l.circle", [B_R] = @"square.grid.2x2",
+        [B_ZL] = @"scope", [B_ZR] = @"arrow.up.right",
+        [B_PLUS] = @"line.3.horizontal", [B_MINUS] = @"map",
+        [B_LEFT] = @"chevron.left", [B_UP] = @"chevron.up",
+        [B_RIGHT] = @"chevron.right", [B_DOWN] = @"chevron.down"
+    };
+    for (int b = 0; b < B_N; b++) {
+        CALayer *glyph = _mobileIcon[b];
+        glyph.hidden = !_mobile || b == B_LS || b == B_RS;
+        _key[b].strokeColor = (_mobile ? [UIColor colorWithWhite:1 alpha:.56] : k_line).CGColor;
+        if (glyph.hidden) continue;
+        CGFloat r = [self mobileRadius:b]; CGPoint c = [self mobileCenter:b];
+        setPath(_key[b], circlePath(c, r));
+        CGFloat size = MAX(8, r * .86);
+        UIImage *sym = [[UIImage systemImageNamed:icons[b] withConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightSemibold]]
+            imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+        if (sym || b == B_Y) {
+            UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+            fmt.scale = scale; fmt.opaque = NO;
+            UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size) format:fmt];
+            UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                if (b == B_Y) {
+                    // A generic vector blade, drawn from geometric primitives, not a game asset.
+                    CGContextRef g = ctx.CGContext;
+                    CGContextTranslateCTM(g, size/2, size/2);
+                    CGContextRotateCTM(g, M_PI_4);
+                    CGContextSetFillColorWithColor(g, UIColor.whiteColor.CGColor);
+                    CGMutablePathRef blade = CGPathCreateMutable();
+                    CGPathMoveToPoint(blade, NULL, 0, -size*.43);
+                    CGPathAddLineToPoint(blade, NULL, size*.10, -size*.25);
+                    CGPathAddLineToPoint(blade, NULL, size*.10, size*.12);
+                    CGPathAddLineToPoint(blade, NULL, -size*.10, size*.12);
+                    CGPathAddLineToPoint(blade, NULL, -size*.10, -size*.25);
+                    CGPathCloseSubpath(blade);
+                    CGContextAddPath(g, blade); CGContextFillPath(g); CGPathRelease(blade);
+                    CGContextFillRect(g, CGRectMake(-size*.24,size*.12,size*.48,size*.08));
+                    CGContextFillRect(g, CGRectMake(-size*.052,size*.20,size*.104,size*.19));
+                    return;
+                }
+                CGFloat f = MIN(size / MAX(1, sym.size.width), size / MAX(1, sym.size.height));
+                CGSize z = CGSizeMake(sym.size.width * f, sym.size.height * f);
+                [sym drawInRect:CGRectMake((size-z.width)/2, (size-z.height)/2, z.width, z.height)];
+            }];
+            glyph.contents = (__bridge id)rendered.CGImage; glyph.contentsScale = scale;
+            glyph.frame = CGRectMake(c.x-size/2, c.y-size/2-(_label[b] ? r*.10 : 0), size, size);
+            if (_label[b]) placeLabel(_label[b], CGPointMake(c.x+r*.32, c.y+r*.55), MAX(7,r*.36));
+        } else if (_label[b]) {
+            // Never lose a mapped input if a particular iOS release lacks an icon.
+            glyph.contents = nil;
+            placeLabel(_label[b], c, MAX(9,r*.65));
+        } else {
+            glyph.contents = nil;
+        }
+    }
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
     UIWindowScene *ws = self.window.windowScene; if (ws) atomic_store(&g_iface_orient, (int)ws.effectiveGeometry.interfaceOrientation);
@@ -821,7 +962,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     }
     static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
     for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * u, K_ARM_IN * u, arms[i].angle, 6 * u));
-    CGFloat mr = K_MENU_R * u; CGPoint mc = self.menuCenter;
+    [self layoutMobileIcons:scale];
+    CGFloat mr = self.menuDrawRadius; CGPoint mc = self.menuCenter;
     if (_menuDragging) {
         CGRect area = self.menuTravelArea;
         if (!CGRectIsEmpty(area))
@@ -830,7 +972,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     }
     _menu.frame = CGRectMake(mc.x - mr, mc.y - mr, 2 * mr, 2 * mr); _menu.layer.cornerRadius = mr;
     _menu.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_menu.bounds].CGPath;
-    [_menu setImage:[UIImage systemImageNamed:@"gearshape.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13 * u weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+    [_menu setImage:[UIImage systemImageNamed:(_mobile ? @"ellipsis" : @"gearshape.fill") withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:(_mobile ? mr * .8 : 13 * u) weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
     CGFloat sr = [self stickR:0];
     _ring.bounds = CGRectMake(0, 0, 2 * sr, 2 * sr);
     setPath(_ring, circlePath(CGPointMake(sr, sr), sr));
@@ -839,7 +981,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     setPath(_knob, circlePath(CGPointMake(k, k), k));
     CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);
     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
-    BOOL dsActive = _dsSkin != nil && _layout.separated && u > 0;
+    BOOL dsActive = !_mobile && _dsSkin != nil && _layout.separated && u > 0;
     if (_dsSkin) {
         if (dsActive) {
             CGFloat deckTop = _layout.foldTop > 0 ? _layout.foldTop : CGRectGetMinY(_layout.controls);
@@ -1349,7 +1491,7 @@ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arra
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
 int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
-bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
+bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || layout == 3 || (layout == 2 && dm_opmode() == 0); }
 void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
 void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 transport
     dispatch_async(dispatch_get_main_queue(), ^{
