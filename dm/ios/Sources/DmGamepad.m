@@ -880,10 +880,10 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 // Rasterize symbols only on layout; normal touch updates reuse all the layers.
 - (void)layoutMobileIcons:(CGFloat)scale {
     static NSString *const icons[B_N] = {
-        [B_A] = @"arrow.triangle.2.circlepath", [B_B] = @"arrow.uturn.backward",
+        [B_A] = @"arrow.clockwise", [B_B] = @"arrow.uturn.backward",
         [B_X] = @"chevron.up.2", [B_Y] = @"bolt.fill",
-        [B_L] = @"l.circle", [B_R] = @"square.grid.2x2",
-        [B_ZL] = @"scope", [B_ZR] = @"arrow.up.right",
+        [B_L] = @"l.circle", [B_R] = @"shield.lefthalf.filled",
+        [B_ZL] = @"sparkles", [B_ZR] = @"scope",
         [B_PLUS] = @"line.3.horizontal", [B_MINUS] = @"map",
         [B_LEFT] = @"chevron.left", [B_UP] = @"chevron.up",
         [B_RIGHT] = @"chevron.right", [B_DOWN] = @"chevron.down"
@@ -895,7 +895,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
         if (glyph.hidden) continue;
         CGFloat r = [self mobileRadius:b]; CGPoint c = [self mobileCenter:b];
         setPath(_key[b], circlePath(c, r));
-        CGFloat size = MAX(8, r * .86);
+        CGFloat size = MAX(8, r * (b == B_Y ? 1.20 : 1.04));
         UIImage *sym = [[UIImage systemImageNamed:icons[b] withConfiguration:
             [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightSemibold]]
             imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
@@ -927,8 +927,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
                 [sym drawInRect:CGRectMake((size-z.width)/2, (size-z.height)/2, z.width, z.height)];
             }];
             glyph.contents = (__bridge id)rendered.CGImage; glyph.contentsScale = scale;
-            glyph.frame = CGRectMake(c.x-size/2, c.y-size/2-(_label[b] ? r*.10 : 0), size, size);
-            if (_label[b]) placeLabel(_label[b], CGPointMake(c.x+r*.32, c.y+r*.55), MAX(7,r*.36));
+            glyph.frame = CGRectMake(c.x-size/2, c.y-size/2-(_label[b] ? r*.16 : 0), size, size);
+            if (_label[b]) placeLabel(_label[b], CGPointMake(c.x+r*.27, c.y+r*.64), MAX(7,r*.34));
         } else if (_label[b]) {
             // Never lose a mapped input if a particular iOS release lacks an icon.
             glyph.contents = nil;
