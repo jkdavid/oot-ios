@@ -1,7 +1,7 @@
-name: Controller editor v2
+name: Gear menu controller editor v3
 on:
   push:
-    branches: [mobile-controls-livecontainer-editor-v2]
+    branches: [mobile-controls-livecontainer-gear-v3]
     paths:
       - 'experiments/livecontainer-controls/**'
       - '.github/workflows/hu-livecontainer-tweak.yml'
@@ -28,18 +28,20 @@ jobs:
           codesign --verify out/HUControls.dylib
           cp experiments/livecontainer-controls/HUControls.m out/
           cat > out/INSTALL.txt <<'EOF'
-          Hyrule Unbound controller editor v2 (experimental)
+          Hyrule Unbound controller editor v3 (experimental)
           Target: oot-ios c742f96615d9, iPhone Duo, wide control region.
           NOT a game or IPA. No game resources included. Device testing required.
           Use only an app-specific LiveContainer Tweaks folder, never the global root.
           Set DM_DS_SKIN=0 in existing Documents/env.txt (already set in supplied config).
           Close app; Tweaks tab > new folder HUControls > import HUControls.dylib.
           Select that folder in OOT-iOS app Settings > Tweak Folder. Launch.
-          Remove or deselect v1 first; never load both libraries.
+          Remove or deselect previous versions first; never load both libraries.
           Use 3D controller layout in the game's menu to see D-pad and L3/R3.
-          Tap Layout in the upper-left corner of the controls. Drag a button or select
+          Open the existing gear menu and tap Edit Layout. Drag a button or select
           it from the selector; use Size and Opacity sliders. Save / Lock persists
           the current pose profile, Reset restores defaults, Cancel discards changes.
+          Layouts saved by v2 are preserved. The separate Layout button is removed.
+          Edit Layout is disabled in Tap mode or unsupported control-region geometry.
           Exit the editor before changing folded/unfolded pose. The native gear and
           invisible right-swipe camera retain their original behavior.
           Face keys now lock at touch-down rather than sliding between buttons.
@@ -50,6 +52,6 @@ jobs:
           shasum -a 256 out/HUControls.dylib > out/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: HUControls-LiveContainer-editor-v2
+          name: HUControls-LiveContainer-gear-v3
           path: out/
           if-no-files-found: error
