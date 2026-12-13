@@ -18,7 +18,7 @@ static CGFloat (*oldDistance)(id,SEL,int,CGPoint);
 static int (*oldBtnAt)(id,SEL,CGPoint);
 static void (*oldLayout)(id,SEL),(*oldArrange)(id,SEL,HULayout);
 static BOOL installed=NO;
-static char poseKey,editorKey,entryKey;
+static char poseKey,editorKey;
 static NSString *const prefsKey=@"HUControls.Editor.v2";
 static NSDictionary *allPrefs;
 static CGRect safeRect(id v){return ((CGRect(*)(id,SEL))objc_msgSend)(v,sel_registerName("safe"));}
@@ -327,29 +327,49 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
 @end
 
 static void openEditor(UIView *pad){
-    if(!active(pad)||objc_getAssociatedObject(pad,&editorKey))return;
+    if(!pad.window||!active(pad)||layoutMode(pad)==2||objc_getAssociatedObject(pad,&editorKey))return;
     resetPad(pad);
     HUEditor *editor=[[HUEditor alloc]initWithPad:pad];
     objc_setAssociatedObject(pad,&editorKey,editor,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [pad addSubview:editor];[pad setNeedsLayout];
 }
+// Compose with the native gear's menu instead of replacing its settings or gesture.
+// Its existing uncached deferred children remain intact and update on every opening.
+static void addEditorMenu(UIView *pad){
+    static NSString *const sectionID=@"org.hyruleunbound.controller-editor";
+    Class gearClass=NSClassFromString(@"DmMenuButton");
+    if(!gearClass)return;
+    UIButton *gear=nil;
+    for(UIView *child in pad.subviews){
+        if([child isKindOfClass:gearClass]&&[child isKindOfClass:UIButton.class]){gear=(UIButton *)child;break;}
+    }
+    UIMenu *native=gear.menu;if(!native)return;
+    for(UIMenuElement *child in native.children){
+        if([child isKindOfClass:UIMenu.class]&&[((UIMenu *)child).identifier isEqualToString:sectionID])return;
+    }
+    __weak UIView *weakPad=pad;
+    UIDeferredMenuElement *deferred=[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)){
+        UIView *current=weakPad;
+        BOOL enabled=current&&active(current)&&layoutMode(current)!=2&&!objc_getAssociatedObject(current,&editorKey);
+        UIAction *action=[UIAction actionWithTitle:@"Edit Layout" image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+            identifier:@"org.hyruleunbound.edit-layout" discoverabilityTitle:nil
+            attributes:enabled?0:UIMenuElementAttributesDisabled state:UIMenuElementStateOff handler:^(UIAction *a){
+                (void)a;
+                // Let UIKit close the context menu before showing the editor.
+                dispatch_async(dispatch_get_main_queue(),^{UIView *target=weakPad;if(target)openEditor(target);});
+            }];
+        completion(@[action]);
+    }];
+    UIMenu *section=[UIMenu menuWithTitle:@"" image:nil identifier:sectionID options:UIMenuOptionsDisplayInline children:@[deferred]];
+    gear.menu=[native menuByReplacingChildren:[@[section] arrayByAddingObjectsFromArray:native.children]];
+}
 static void layout(id v,SEL s){
     oldLayout(v,s);UIView *pad=v;decorate(pad);
-    UIButton *entry=objc_getAssociatedObject(pad,&entryKey);
+    addEditorMenu(pad);
     HUEditor *editor=objc_getAssociatedObject(pad,&editorKey);
     BOOL enabled=active(pad)&&layoutMode(pad)!=2;
     if(editor&&(!enabled||![editor.profile isEqual:pose(pad)])){[editor cancel];editor=nil;}
-    if(!enabled){entry.hidden=YES;return;}
-    if(!entry){
-        entry=[UIButton buttonWithType:UIButtonTypeSystem];[entry setTitle:@"Layout" forState:UIControlStateNormal];
-        [entry setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];entry.titleLabel.font=[UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-        entry.backgroundColor=[UIColor colorWithWhite:.1 alpha:.7];entry.layer.cornerRadius=6;entry.accessibilityLabel=@"Edit controller layout";
-        __weak UIView *weak=pad;
-        [entry addAction:[UIAction actionWithHandler:^(UIAction *a){(void)a;if(weak)openEditor(weak);}] forControlEvents:UIControlEventTouchUpInside];
-        objc_setAssociatedObject(pad,&entryKey,entry,OBJC_ASSOCIATION_RETAIN_NONATOMIC);[pad addSubview:entry];
-    }
-    CGRect r=safeRect(pad);entry.frame=CGRectMake(r.origin.x+4,r.origin.y+4,54,30);entry.hidden=editor!=nil;
-    if(editor){editor.frame=r;[pad bringSubviewToFront:editor];}else [pad bringSubviewToFront:entry];
+    if(editor){editor.frame=safeRect(pad);[pad bringSubviewToFront:editor];}
 }
 
 static BOOL signature(Class c,const char *name,const char *ret,unsigned argc){
@@ -377,6 +397,6 @@ static void install(unsigned retries){
     }
     HOOK("layoutSubviews",layout,oldLayout);
 #undef HOOK
-    installed=YES;NSLog(@"[Hyrule Unbound] controller editor v2 loaded; DM_DS_SKIN=0 required");
+    installed=YES;NSLog(@"[Hyrule Unbound] gear-menu controller editor v3 loaded; DM_DS_SKIN=0 required");
 }
 __attribute__((constructor)) static void start(void){dispatch_async(dispatch_get_main_queue(),^{install(120);});}
