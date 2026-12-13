@@ -1,0 +1,48 @@
+name: Experimental controller tweak
+on:
+  push:
+    branches: [mobile-controls-livecontainer-experiment]
+    paths:
+      - 'experiments/livecontainer-controls/**'
+      - '.github/workflows/hu-livecontainer-tweak.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile arm64 iOS library
+        run: |
+          set -euxo pipefail
+          mkdir -p out
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK" -fobjc-arc -fblocks -O2 -Wall -Wextra -dynamiclib -framework UIKit -framework QuartzCore -framework Foundation -Wl,-install_name,@rpath/HUControls.dylib experiments/livecontainer-controls/HUControls.m -o out/HUControls.dylib
+          file out/HUControls.dylib
+          xcrun lipo -verify_arch arm64 out/HUControls.dylib
+          xcrun otool -hv out/HUControls.dylib
+          xcrun otool -L out/HUControls.dylib
+          codesign --force --sign - out/HUControls.dylib
+          codesign --verify out/HUControls.dylib
+          cp experiments/livecontainer-controls/HUControls.m out/
+          cat > out/INSTALL.txt <<'EOF'
+          Hyrule Unbound experimental controller-only add-on
+          Target: oot-ios c742f96615d9, iPhone Duo, wide control region.
+          NOT a game or IPA. No game resources included. Device testing required.
+          Use only an app-specific LiveContainer Tweaks folder, never the global root.
+          Set DM_DS_SKIN=0 in existing Documents/env.txt (already set in supplied config).
+          Close app; Tweaks tab > new folder HUControls > import HUControls.dylib.
+          Select that folder in OOT-iOS app Settings > Tweak Folder. Launch.
+          For directional pad use 3D controller layout in the game's menu.
+          If layout does not load or any input is wrong, close the game and detach
+          the tweak folder, then relaunch. Do not remove existing app or data.
+          Do not disable code signing or change JIT settings for this test.
+          EOF
+          shasum -a 256 out/HUControls.dylib > out/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HUControls-LiveContainer-experimental
+          path: out/
+          if-no-files-found: error
