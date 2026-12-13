@@ -21,7 +21,7 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK" -fobjc-arc -fblocks -O2 -Wall -Wextra -dynamiclib -framework UIKit -framework QuartzCore -framework Foundation -framework CoreGraphics -Wl,-install_name,@rpath/HUControls.dylib experiments/livecontainer-controls/HUControls.m -o out/HUControls.dylib
           file out/HUControls.dylib
-          xcrun lipo -verify_arch arm64 out/HUControls.dylib
+          xcrun lipo out/HUControls.dylib -verify_arch arm64
           xcrun otool -hv out/HUControls.dylib
           xcrun otool -L out/HUControls.dylib
           codesign --force --sign - out/HUControls.dylib
