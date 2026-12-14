@@ -164,7 +164,7 @@ static NSString *symbol(int b) {
         case PadB:return @"arrow.uturn.backward";
         case PadX:return @"chevron.up.2";
         case PadY:return @"blade";
-        case PadL:return @"l.button.roundedbottom.horizontal";
+        case PadL:return @"shoulder";
         case PadR:return @"shield.lefthalf.filled";
         case PadZL:return @"sparkles";
         case PadZR:return @"scope";
@@ -182,13 +182,25 @@ static UIImage *symbolImage(int b) {
     if(!cache)cache=[NSMutableDictionary dictionary];
     UIImage *cached=cache[@(b)];if(cached)return cached;
     NSString *name=symbol(b);if(!name)return nil;
-    UIImage *system=b==PadY?nil:[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:36 weight:UIImageSymbolWeightSemibold]];
-    if(!system&&b==PadL)system=[UIImage systemImageNamed:@"l.rectangle.roundedbottom"];
-    if(!system&&b==PadL)system=[UIImage systemImageNamed:@"l.circle"];
+    UIImage *system=(b==PadY||b==PadL)?nil:[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:36 weight:UIImageSymbolWeightSemibold]];
     if(!system&&b==PadA)system=[UIImage systemImageNamed:@"arrow.clockwise"];
     if(!system&&b==PadX)system=[UIImage systemImageNamed:@"chevron.up"];
-    if(!system&&b!=PadY)return nil;
+    if(!system&&b!=PadY&&b!=PadL)return nil;
     UIImage *rendered=[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(48,48)] imageWithActions:^(UIGraphicsImageRendererContext *ctx){
+        if(b==PadL){
+            // Approved original shoulder-trigger vector; same path as the design preview.
+            CGContextRef g=ctx.CGContext;
+            CGContextTranslateCTM(g,24,24);CGContextScaleCTM(g,.76,.76);CGContextTranslateCTM(g,-50,-50);
+            CGContextSetStrokeColorWithColor(g,UIColor.whiteColor.CGColor);
+            CGContextSetLineWidth(g,3.5);CGContextSetLineCap(g,kCGLineCapRound);CGContextSetLineJoin(g,kCGLineJoinRound);
+            CGContextBeginPath(g);CGContextMoveToPoint(g,28,35);
+            CGContextAddQuadCurveToPoint(g,28,31,33,31);CGContextAddLineToPoint(g,67,31);
+            CGContextAddQuadCurveToPoint(g,72,31,72,36);CGContextAddLineToPoint(g,72,50);
+            CGContextAddQuadCurveToPoint(g,72,65,58,67);CGContextAddLineToPoint(g,42,67);
+            CGContextAddQuadCurveToPoint(g,28,65,28,50);CGContextClosePath(g);CGContextStrokePath(g);
+            CGContextBeginPath(g);CGContextMoveToPoint(g,46,41);CGContextAddLineToPoint(g,46,56);
+            CGContextAddLineToPoint(g,56,56);CGContextStrokePath(g);return;
+        }
         if(b==PadY){
             CGContextRef g=ctx.CGContext;
             CGContextTranslateCTM(g,24,24);CGContextRotateCTM(g,M_PI_4);
