@@ -8,7 +8,7 @@
 #include <string.h>
 #include <math.h>
 
-enum { PadA=0,PadB,PadX,PadY,PadLS,PadRS,PadL,PadR,PadZL,PadZR,PadPlus,PadMinus,PadLeft,PadUp,PadRight,PadDown,PadStick,PadDpad,PadCount };
+enum { PadA=0,PadB,PadX,PadY,PadLS,PadRS,PadL,PadR,PadZL,PadZR,PadPlus,PadMinus,PadLeft,PadUp,PadRight,PadDown,PadStick,PadDpad,PadCamera,PadCount,PadSprint };
 typedef struct { CGRect game,controls; BOOL separated,topSafeOnly,customPicture,folded; CGFloat foldTop; } HULayout;
 static CGPoint (*oldDrop)(id,SEL,int),(*oldFace)(id,SEL,int),(*oldClick)(id,SEL,int),(*oldMobileCenter)(id,SEL,int);
 static CGPoint (*oldStick)(id,SEL),(*oldDpad)(id,SEL),(*oldCenter)(id,SEL);
@@ -18,7 +18,9 @@ static CGFloat (*oldDistance)(id,SEL,int,CGPoint);
 static int (*oldBtnAt)(id,SEL,CGPoint);
 static void (*oldLayout)(id,SEL),(*oldArrange)(id,SEL,HULayout);
 static BOOL installed=NO;
-static char poseKey,editorKey;
+static char poseKey,editorKey,guideKey,holdKey;
+static void (*oldRefresh)(id,SEL);
+static Ivar buttonBitsIvar,faceBitsIvar;
 static NSString *const prefsKey=@"HUControls.Editor.v2";
 static NSDictionary *allPrefs;
 static CGRect safeRect(id v){return ((CGRect(*)(id,SEL))objc_msgSend)(v,sel_registerName("safe"));}
@@ -45,10 +47,10 @@ static BOOL active(id v){
 }
 static NSString *keyFor(int b){return [NSString stringWithFormat:@"%d",b];}
 static NSString *controlName(int b){
-    static NSArray *names; if(!names)names=@[@"A",@"B",@"X",@"Y",@"L3",@"R3",@"L",@"R",@"ZL",@"ZR",@"+",@"−",@"←",@"↑",@"→",@"↓",@"Move",@"D-pad"];
+    static NSArray *names; if(!names)names=@[@"A",@"B",@"X",@"Y",@"L3",@"R3",@"L",@"R",@"ZL",@"ZR",@"+",@"−",@"←",@"↑",@"→",@"↓",@"Move",@"D-pad",@"Camera guide"];
     return b>=0&&b<PadCount?names[b]:@"?";
 }
-static NSArray<NSNumber *> *editableButtons(void){return @[@(PadStick),@(PadDpad),@0,@1,@2,@3,@6,@7,@8,@9,@10,@11,@4,@5];}
+static NSArray<NSNumber *> *editableButtons(void){return @[@(PadStick),@(PadCamera),@(PadDpad),@0,@1,@2,@3,@6,@7,@8,@9,@10,@11,@4,@5];}
 static NSDictionary *posePrefs(id v){
     if(!allPrefs){id raw=[NSUserDefaults.standardUserDefaults objectForKey:prefsKey];allPrefs=[raw isKindOfClass:NSDictionary.class]?raw:@{};}
     id d=allPrefs[pose(v)]; return [d isKindOfClass:NSDictionary.class]?d:@{};
@@ -62,6 +64,8 @@ static CGFloat val(NSDictionary *p,int b,NSString *k,CGFloat fallback,CGFloat lo
     id n=item(p,b)[k];return [n isKindOfClass:NSNumber.class]?clamp([n doubleValue],lo,hi):fallback;
 }
 static CGFloat scaleFor(NSDictionary *p,int b){return val(p,b,@"s",1,.6,1.45);}
+static CGFloat iconScaleFor(NSDictionary *p,int b){return val(p,b,@"i",1,.5,1.5);}
+static BOOL guideEnabled(NSDictionary *p){return val(p,PadCamera,@"g",0,0,1)>.5;}
 static CGFloat opacityFor(NSDictionary *p,int b){return val(p,b,@"o",.95,.2,1);}
 static CGPoint normDefault(id v,int b){
     CGRect r=safeRect(v);CGFloat u=metric(v,"u"),g=metric(v,"faceGap");
@@ -69,6 +73,7 @@ static CGPoint normDefault(id v,int b){
     CGFloat cy=clamp(.75, (g+27*u+6)/r.size.height,1-(g+27*u+6)/r.size.height);
     switch(b){
         case PadStick:return CGPointMake(.23,.76);
+        case PadCamera:return CGPointMake(.60,.25);
         case PadDpad:return CGPointMake(.23,.31);
         case PadL:return CGPointMake(.73,.24);
         case PadR:return CGPointMake(.91,.24);
@@ -90,6 +95,7 @@ static CGPoint normDefault(id v,int b){
 static CGFloat baseRadius(id v,int b){
     CGFloat u=metric(v,"u");
     if(b==PadStick)return oldStickR(v,sel_registerName("stickR:"),0);
+    if(b==PadCamera)return MIN(safeRect(v).size.width,safeRect(v).size.height)*.053;
     if(b==PadDpad)return oldDpadR(v,sel_registerName("dpadR"));
     if(layoutMode(v)==3&&oldMobileRadius&&b>=0&&b<=PadMinus)return oldMobileRadius(v,sel_registerName("mobileRadius:"),b);
     if(b==PadL||b==PadR||b==PadZL||b==PadZR)return oldDropR(v,sel_registerName("dropR:"),b);
@@ -156,18 +162,12 @@ static int btnAt(id v,SEL s,CGPoint p){
     }
     return best;
 }
-// Platform-provided SF Symbols, with an original simple blade and letter fallback.
-// These are semantic controller glyphs, not extracted game artwork.
+// Original action glyphs, based on the approved preview; SF Symbols only for
+// unchanged directional/menu/map keys. PadSprint is a visual-only held-A variant.
 static NSString *symbol(int b) {
     switch(b){
-        case PadA:return @"arrow.triangle.2.circlepath";
-        case PadB:return @"arrow.uturn.backward";
-        case PadX:return @"chevron.up.2";
-        case PadY:return @"blade";
-        case PadL:return @"shoulder";
-        case PadR:return @"shield.lefthalf.filled";
-        case PadZL:return @"sparkles";
-        case PadZR:return @"scope";
+        case PadA:case PadB:case PadX:case PadY:case PadL:case PadR:case PadZL:case PadZR:
+        case PadRS:case PadStick:case PadCamera:case PadSprint:return @"action";
         case PadPlus:return @"line.3.horizontal";
         case PadMinus:return @"map";
         case PadLeft:return @"arrowtriangle.left.fill";
@@ -177,21 +177,21 @@ static NSString *symbol(int b) {
         default:return nil;
     }
 }
-// Visible glyph extent / available button diameter. Source-image padding is removed
-// once at rasterization so different SF Symbol aspect ratios have comparable weights.
 static CGFloat glyphFraction(int b){
     switch(b){
-        case PadY:return .53;
-        case PadA:case PadB:return .45;
-        case PadX:return .43;
-        case PadZL:return .46;
-        case PadZR:return .47;
-        case PadR:return .43;
-        case PadL:return .46;
-        case PadPlus:return .39;
-        case PadMinus:return .44;
-        case PadLeft:case PadUp:case PadRight:case PadDown:return .38;
-        default:return .43;
+        case PadY:return .43;
+        case PadA:return .41;
+        case PadB:case PadX:return .40;
+        case PadZL:return .43;
+        case PadZR:return .49;
+        case PadR:case PadL:return .47;
+        case PadStick:return .40;
+        case PadCamera:case PadRS:return .44;
+        case PadSprint:return .45;
+        case PadPlus:return .36;
+        case PadMinus:return .41;
+        case PadLeft:case PadUp:case PadRight:case PadDown:return .35;
+        default:return .40;
     }
 }
 static CGFloat glyphRadiusExtent(id v,int b,CGFloat r){
@@ -199,8 +199,8 @@ static CGFloat glyphRadiusExtent(id v,int b,CGFloat r){
         return MIN(r,CGRectGetHeight(pill(v,sel_registerName("pillRect:"),b))*.5);
     return r;
 }
-static CGRect centeredGlyphFrame(CGPoint c,CGFloat r,int b){
-    CGFloat size=MAX(3,2*r*glyphFraction(b));
+static CGRect centeredGlyphFrame(CGPoint c,CGFloat r,int b,CGFloat iconScale){
+    CGFloat size=MAX(2,2*r*glyphFraction(b)*clamp(iconScale,.5,1.5));
     return CGRectMake(c.x-size*.5,c.y-size*.5,size,size);
 }
 // Trim transparent margin exactly once, preserving anti-aliasing with a small pixel
@@ -233,48 +233,75 @@ static UIImage *tightGlyph(UIImage *img){
     }
     CGContextRelease(ctx);return result;
 }
+static void drawActionGlyph(CGContextRef g,int b){
+    CGContextSetStrokeColorWithColor(g,UIColor.whiteColor.CGColor);
+    CGContextSetFillColorWithColor(g,UIColor.whiteColor.CGColor);
+    CGContextSetLineWidth(g,3.8);CGContextSetLineCap(g,kCGLineCapRound);CGContextSetLineJoin(g,kCGLineJoinRound);
+    switch(b){
+    case PadY:
+        CGContextTranslateCTM(g,48,48);CGContextRotateCTM(g,M_PI_4);
+        CGContextBeginPath(g);CGContextMoveToPoint(g,0,-27);CGContextAddLineToPoint(g,5.5,-18);CGContextAddLineToPoint(g,5.5,7);CGContextAddLineToPoint(g,-5.5,7);CGContextAddLineToPoint(g,-5.5,-18);CGContextClosePath(g);CGContextFillPath(g);
+        CGContextFillRect(g,CGRectMake(-13,7,26,5));CGContextFillRect(g,CGRectMake(-3,12,6,12));
+        CGContextFillEllipseInRect(g,CGRectMake(-3.5,20.5,7,7));break;
+    case PadStick: 
+        CGContextBeginPath(g);CGContextMoveToPoint(g,48,27);CGContextAddLineToPoint(g,48,69);CGContextMoveToPoint(g,27,48);CGContextAddLineToPoint(g,69,48);CGContextMoveToPoint(g,41,34);CGContextAddLineToPoint(g,48,27);CGContextAddLineToPoint(g,55,34);CGContextMoveToPoint(g,41,62);CGContextAddLineToPoint(g,48,69);CGContextAddLineToPoint(g,55,62);CGContextMoveToPoint(g,34,41);CGContextAddLineToPoint(g,27,48);CGContextAddLineToPoint(g,34,55);CGContextMoveToPoint(g,62,41);CGContextAddLineToPoint(g,69,48);CGContextAddLineToPoint(g,62,55);CGContextStrokePath(g);
+        break;
+    case PadCamera: 
+        {CGPathRef p=CGPathCreateWithRoundedRect(CGRectMake(35,40,26,18),3,3,NULL);CGContextAddPath(g,p);CGContextStrokePath(g);CGPathRelease(p);}
+        CGContextStrokeEllipseInRect(g,CGRectMake(43,44,10,10));
+        CGContextBeginPath(g);CGContextMoveToPoint(g,24,40);CGContextAddCurveToPoint(g,28,22,57,18,70,36);CGContextAddLineToPoint(g,63,33);CGContextMoveToPoint(g,70,36);CGContextAddLineToPoint(g,72,27);CGContextMoveToPoint(g,72,57);CGContextAddCurveToPoint(g,68,75,39,79,26,61);CGContextAddLineToPoint(g,24,70);CGContextMoveToPoint(g,26,61);CGContextAddLineToPoint(g,33,64);CGContextStrokePath(g);
+        break;
+    case PadRS: 
+        {CGPathRef p=CGPathCreateWithRoundedRect(CGRectMake(36,36,24,24),4,4,NULL);CGContextAddPath(g,p);CGContextStrokePath(g);CGPathRelease(p);}
+        CGContextStrokeEllipseInRect(g,CGRectMake(43,43,10,10));
+        CGContextBeginPath(g);CGContextMoveToPoint(g,48,24);CGContextAddLineToPoint(g,48,32);CGContextMoveToPoint(g,48,64);CGContextAddLineToPoint(g,48,72);CGContextMoveToPoint(g,24,48);CGContextAddLineToPoint(g,32,48);CGContextMoveToPoint(g,64,48);CGContextAddLineToPoint(g,72,48);CGContextStrokePath(g);
+        break;
+    case PadX: 
+        CGContextBeginPath(g);CGContextMoveToPoint(g,48,25);CGContextAddLineToPoint(g,48,55);CGContextMoveToPoint(g,34,39);CGContextAddLineToPoint(g,48,25);CGContextAddLineToPoint(g,62,39);CGContextMoveToPoint(g,33,69);CGContextAddLineToPoint(g,63,69);CGContextStrokePath(g);
+        break;
+    case PadA: 
+        CGContextBeginPath(g);CGContextMoveToPoint(g,42,53);CGContextAddLineToPoint(g,42,32);CGContextAddQuadCurveToPoint(g,42,26,47,26);CGContextAddQuadCurveToPoint(g,52,26,52,32);CGContextAddLineToPoint(g,52,43);CGContextAddQuadCurveToPoint(g,66,41,66,53);CGContextAddLineToPoint(g,66,59);CGContextAddQuadCurveToPoint(g,66,70,55,70);CGContextAddLineToPoint(g,44,70);CGContextAddLineToPoint(g,30,54);CGContextAddQuadCurveToPoint(g,27,49,32,47);CGContextClosePath(g);CGContextStrokePath(g);
+        CGContextBeginPath(g);CGContextMoveToPoint(g,33,29);CGContextAddLineToPoint(g,29,24);CGContextMoveToPoint(g,60,29);CGContextAddLineToPoint(g,64,24);CGContextStrokePath(g);
+        break;
+    case PadSprint: 
+        CGContextFillEllipseInRect(g,CGRectMake(51,23,12,12));
+        CGContextBeginPath(g);CGContextMoveToPoint(g,53,40);CGContextAddLineToPoint(g,43,50);CGContextAddLineToPoint(g,55,57);CGContextAddLineToPoint(g,43,73);CGContextMoveToPoint(g,43,50);CGContextAddLineToPoint(g,30,62);CGContextAddLineToPoint(g,21,62);CGContextMoveToPoint(g,53,40);CGContextAddLineToPoint(g,66,46);CGContextAddLineToPoint(g,72,36);CGContextMoveToPoint(g,52,40);CGContextAddLineToPoint(g,39,37);CGContextAddLineToPoint(g,31,45);CGContextStrokePath(g);
+        break;
+    case PadB: 
+        CGContextBeginPath(g);CGContextMoveToPoint(g,48,25);CGContextAddLineToPoint(g,48,52);CGContextMoveToPoint(g,38,42);CGContextAddLineToPoint(g,48,52);CGContextAddLineToPoint(g,58,42);CGContextMoveToPoint(g,28,52);CGContextAddLineToPoint(g,28,66);CGContextAddQuadCurveToPoint(g,28,69,32,69);CGContextAddLineToPoint(g,64,69);CGContextAddQuadCurveToPoint(g,68,69,68,66);CGContextAddLineToPoint(g,68,52);CGContextStrokePath(g);
+        break;
+    case PadZL: 
+        CGContextBeginPath(g);CGContextMoveToPoint(g,48,25);CGContextAddLineToPoint(g,66,32);CGContextAddLineToPoint(g,66,48);CGContextAddQuadCurveToPoint(g,66,61,48,71);CGContextAddQuadCurveToPoint(g,30,61,30,48);CGContextAddLineToPoint(g,30,32);CGContextClosePath(g);CGContextStrokePath(g);
+        CGContextStrokeEllipseInRect(g,CGRectMake(40,38,16,16));
+        CGContextBeginPath(g);CGContextMoveToPoint(g,48,34);CGContextAddLineToPoint(g,48,40);CGContextMoveToPoint(g,48,52);CGContextAddLineToPoint(g,48,58);CGContextMoveToPoint(g,36,46);CGContextAddLineToPoint(g,42,46);CGContextMoveToPoint(g,54,46);CGContextAddLineToPoint(g,60,46);CGContextStrokePath(g);
+        break;
+    case PadZR: 
+        CGContextBeginPath(g);CGContextMoveToPoint(g,49,24);CGContextAddQuadCurveToPoint(g,52,43,71,47);CGContextAddQuadCurveToPoint(g,52,51,49,70);CGContextAddQuadCurveToPoint(g,45,51,26,47);CGContextAddQuadCurveToPoint(g,45,43,49,24);CGContextClosePath(g);CGContextFillPath(g);
+        CGContextBeginPath(g);CGContextMoveToPoint(g,29,23);CGContextAddQuadCurveToPoint(g,31,31,39,33);CGContextAddQuadCurveToPoint(g,31,35,29,43);CGContextAddQuadCurveToPoint(g,27,35,19,33);CGContextAddQuadCurveToPoint(g,27,31,29,23);CGContextClosePath(g);CGContextFillPath(g);
+        CGContextBeginPath(g);CGContextMoveToPoint(g,67,21);CGContextAddLineToPoint(g,70,28);CGContextAddLineToPoint(g,77,30);CGContextAddLineToPoint(g,70,33);CGContextAddLineToPoint(g,67,40);CGContextAddLineToPoint(g,64,33);CGContextAddLineToPoint(g,57,30);CGContextAddLineToPoint(g,64,28);CGContextClosePath(g);CGContextFillPath(g);
+        break;
+    case PadL: case PadR:
+        {CGPathRef p=CGPathCreateWithRoundedRect(CGRectMake(21,39,14,18),3,3,NULL);CGContextAddPath(g,p);CGContextStrokePath(g);CGPathRelease(p);}
+        {CGPathRef p=CGPathCreateWithRoundedRect(CGRectMake(42,35,13,26),3,3,NULL);CGContextAddPath(g,p);CGContextFillPath(g);CGPathRelease(p);}
+        {CGPathRef p=CGPathCreateWithRoundedRect(CGRectMake(62,39,14,18),3,3,NULL);CGContextAddPath(g,p);CGContextStrokePath(g);CGPathRelease(p);}
+        break;
+    default:break;
+    }
+}
 static UIImage *symbolImage(int b) {
     static NSMutableDictionary<NSNumber*,UIImage*> *cache;
     if(!cache)cache=[NSMutableDictionary dictionary];
     UIImage *cached=cache[@(b)];if(cached)return cached;
     NSString *name=symbol(b);if(!name)return nil;
-    UIImage *system=(b==PadY||b==PadL)?nil:[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:36 weight:UIImageSymbolWeightSemibold]];
-    if(!system&&b==PadA)system=[UIImage systemImageNamed:@"arrow.clockwise"];
-    if(!system&&b==PadX)system=[UIImage systemImageNamed:@"chevron.up"];
-    if(!system&&b!=PadY&&b!=PadL)return nil;
-    UIImage *rendered=[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(48,48)] imageWithActions:^(UIGraphicsImageRendererContext *ctx){
-        if(b==PadL){
-            // Approved original shoulder-trigger vector; same path as the design preview.
-            CGContextRef g=ctx.CGContext;
-            CGContextTranslateCTM(g,24,24);CGContextScaleCTM(g,.76,.76);CGContextTranslateCTM(g,-50,-50);
-            CGContextSetStrokeColorWithColor(g,UIColor.whiteColor.CGColor);
-            CGContextSetLineWidth(g,3.5);CGContextSetLineCap(g,kCGLineCapRound);CGContextSetLineJoin(g,kCGLineJoinRound);
-            CGContextBeginPath(g);CGContextMoveToPoint(g,28,35);
-            CGContextAddQuadCurveToPoint(g,28,31,33,31);CGContextAddLineToPoint(g,67,31);
-            CGContextAddQuadCurveToPoint(g,72,31,72,36);CGContextAddLineToPoint(g,72,50);
-            CGContextAddQuadCurveToPoint(g,72,65,58,67);CGContextAddLineToPoint(g,42,67);
-            CGContextAddQuadCurveToPoint(g,28,65,28,50);CGContextClosePath(g);CGContextStrokePath(g);
-            CGContextBeginPath(g);CGContextMoveToPoint(g,46,41);CGContextAddLineToPoint(g,46,56);
-            CGContextAddLineToPoint(g,56,56);CGContextStrokePath(g);return;
-        }
-        if(b==PadY){
-            CGContextRef g=ctx.CGContext;
-            CGContextTranslateCTM(g,24,24);CGContextRotateCTM(g,M_PI_4);
-            CGContextSetFillColorWithColor(g,UIColor.whiteColor.CGColor);
-            // Original faceted blade with a short rectangular hilt.
-            CGContextBeginPath(g);CGContextMoveToPoint(g,0,-22);
-            CGContextAddLineToPoint(g,5,-14);CGContextAddLineToPoint(g,5,5);
-            CGContextAddLineToPoint(g,-5,5);CGContextAddLineToPoint(g,-5,-14);
-            CGContextClosePath(g);CGContextFillPath(g);
-            CGContextFillRect(g,CGRectMake(-11,5,22,4));
-            CGContextFillRect(g,CGRectMake(-2.5,9,5,10));
-            CGContextFillEllipseInRect(g,CGRectMake(-3,17,6,6));
-            return;
-        }
+    BOOL action=[name isEqualToString:@"action"];
+    UIImage *system=action?nil:[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:50 weight:UIImageSymbolWeightSemibold]];
+    if(!system&&!action)return nil;
+    UIImage *rendered=[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(96,96)] imageWithActions:^(UIGraphicsImageRendererContext *ctx){
+        if(action){CGContextScaleCTM(ctx.CGContext,.96,.96);drawActionGlyph(ctx.CGContext,b);return;}
         UIImage *white=[system imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
-        CGFloat f=MIN(38/MAX(1,white.size.width),38/MAX(1,white.size.height));
+        CGFloat f=MIN(76/MAX(1,white.size.width),76/MAX(1,white.size.height));
         CGSize z=CGSizeMake(white.size.width*f,white.size.height*f);
-        [white drawInRect:CGRectMake((48-z.width)/2,(48-z.height)/2,z.width,z.height)];
+        [white drawInRect:CGRectMake((96-z.width)/2,(96-z.height)/2,z.width,z.height)];
     }];
     if(rendered){rendered=tightGlyph(rendered);cache[@(b)]=rendered;}
     return rendered;
@@ -299,6 +326,67 @@ static CALayer *iconLayer(CAShapeLayer *key,int b){
 static void removeIcon(CAShapeLayer *key){
     for(CALayer *l in [key.sublayers copy])if([l.name isEqualToString:@"HUActionIcon"])[l removeFromSuperlayer];
 }
+// A's sprint animation is cosmetic: observe the existing native held-button
+// state only when the expected ivar is present; never modify game input.
+@interface HUHoldState : NSObject
+@property(nonatomic,weak) CALayer *icon;
+@property(nonatomic) BOOL pressed;
+@property(nonatomic) BOOL sprint;
+@property(nonatomic) NSUInteger serial;
+@end
+@implementation HUHoldState
+@end
+static HUHoldState *holdState(UIView *v){
+    HUHoldState *h=objc_getAssociatedObject(v,&holdKey);
+    if(!h){h=[HUHoldState new];objc_setAssociatedObject(v,&holdKey,h,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+    return h;
+}
+static void setAImage(HUHoldState *h,BOOL sprint){
+    UIImage *img=symbolImage(sprint?PadSprint:PadA);if(!img||!h.icon)return;
+    [CATransaction begin];[CATransaction setDisableActions:YES];
+    h.icon.contents=(__bridge id)img.CGImage;h.icon.contentsScale=img.scale;[CATransaction commit];
+}
+static uint64_t readBits(id v,Ivar field){
+    if(!field)return 0;
+    uint64_t value=0;const unsigned char *obj=(const unsigned char *)(__bridge void *)v;
+    memcpy(&value,obj+ivar_getOffset(field),sizeof(value));return value;
+}
+static void refreshHook(id v,SEL s){
+    oldRefresh(v,s);
+    HUHoldState *h=objc_getAssociatedObject(v,&holdKey);
+    if(!h||!h.icon||!buttonBitsIvar)return;
+    BOOL pressed=((readBits(v,buttonBitsIvar)|readBits(v,faceBitsIvar)) & (1ull<<PadA))!=0;
+    if(pressed==h.pressed)return;
+    h.pressed=pressed;NSUInteger serial=++h.serial;h.sprint=NO;setAImage(h,NO);
+    if(pressed){
+        __weak UIView *weak=v;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            UIView *current=weak;HUHoldState *state=current?objc_getAssociatedObject(current,&holdKey):nil;
+            if(state&&state.serial==serial&&state.pressed&&state.icon&&active(current)){
+                state.sprint=YES;setAImage(state,YES);
+            }
+        });
+    }
+}
+static void cameraGuide(UIView *v,CALayer *group,NSDictionary *p,BOOL enabled){
+    CALayer *guide=objc_getAssociatedObject(v,&guideKey);
+    if(!enabled||!group||!guideEnabled(p)||(layoutMode(v)!=1&&layoutMode(v)!=3)){
+        [guide removeFromSuperlayer];return;
+    }
+    if(!guide){
+        guide=[CALayer layer];guide.name=@"HUCameraGuide";
+        CALayer *icon=[CALayer layer];icon.name=@"HUCameraGlyph";icon.contentsGravity=kCAGravityResizeAspect;
+        UIImage *img=symbolImage(PadCamera);icon.contents=(__bridge id)img.CGImage;icon.contentsScale=img.scale;
+        [guide addSublayer:icon];objc_setAssociatedObject(v,&guideKey,guide,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if(guide.superlayer!=group)[group addSublayer:guide];
+    CGFloat r=radius(v,PadCamera,p);CGPoint c=coord(v,PadCamera);
+    guide.bounds=CGRectMake(0,0,2*r,2*r);guide.position=c;guide.cornerRadius=r;
+    guide.backgroundColor=[UIColor colorWithWhite:.04 alpha:.28].CGColor;
+    guide.borderColor=[UIColor colorWithWhite:1 alpha:.32].CGColor;guide.borderWidth=1;
+    guide.opacity=opacityFor(p,PadCamera);
+    guide.sublayers.firstObject.frame=centeredGlyphFrame(CGPointMake(r,r),r,PadCamera,iconScaleFor(p,PadCamera));
+}
 static void decorate(UIView *v){
     int mode=layoutMode(v);BOOL enabled=active(v)&&mode!=2;NSDictionary *p=enabled?posePrefs(v):@{};
     NSMutableArray<CATextLayer*> *labels=[NSMutableArray array];collectLabels(v.layer,labels,0);
@@ -309,14 +397,15 @@ static void decorate(UIView *v){
         if(b<0||![label.superlayer isKindOfClass:CAShapeLayer.class])continue;
         CAShapeLayer *key=(CAShapeLayer*)label.superlayer;
         if(b==PadA)group=key.superlayer;
-        if(!enabled){removeIcon(key);key.opacity=1;continue;}
+        if(!enabled){removeIcon(key);key.opacity=1;if(b==PadA){HUHoldState *h=objc_getAssociatedObject(v,&holdKey);h.icon=nil;h.pressed=NO;h.sprint=NO;h.serial++;}continue;}
         key.opacity=opacityFor(p,b);
         CGPoint c=coord(v,b);CGFloat r=radius(v,b,p);
         if(b<=PadY||b==PadLS||b==PadRS)circle(key,c,r);
         CALayer *icon=iconLayer(key,b);if(!icon)continue;
         // Large, centered glyph; a lightweight letter chip provides the original input name.
         CGFloat extent=glyphRadiusExtent(v,b,r);
-        icon.frame=centeredGlyphFrame(c,extent,b);
+        icon.frame=centeredGlyphFrame(c,extent,b,iconScaleFor(p,b));
+        if(b==PadA){HUHoldState *h=holdState(v);h.icon=icon;setAImage(h,h.sprint);}
         CGFloat fs=MAX(6,extent*.32),h=fs*1.35,w=MAX(h,fs*(letter.length+.65));
         // Keep the input badge outside the centered glyph's visual space.
         CGFloat bx=extent*.72,by=extent*.76;
@@ -329,16 +418,21 @@ static void decorate(UIView *v){
     }
     // The native class keeps one shape per key; newer versions interleave native icon layers.
     NSMutableArray<CAShapeLayer*> *shapes=[NSMutableArray array];
-    NSArray<CALayer*> *children=group.sublayers;
+    NSMutableArray<CALayer*> *children=[NSMutableArray array];
+    for(CALayer *l in group.sublayers)if(![l.name isEqualToString:@"HUCameraGuide"])[children addObject:l];
     for(CALayer *l in children)if([l isKindOfClass:CAShapeLayer.class])[shapes addObject:(CAShapeLayer *)l];
     if(shapes.count==18){
         shapes[0].opacity=shapes[1].opacity=enabled?opacityFor(p,PadStick):1;
+        CAShapeLayer *knob=shapes[1];
+        if(enabled){CALayer *glyph=iconLayer(knob,PadStick);CGRect box=knob.bounds;
+            glyph.frame=centeredGlyphFrame(CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box)),MIN(box.size.width,box.size.height)*.5,PadStick,iconScaleFor(p,PadStick));
+        }else removeIcon(knob);
         for(int b=PadLeft;b<=PadDown;b++){
             CAShapeLayer *key=shapes[b+2];key.opacity=enabled?opacityFor(p,PadDpad):1;
             if(!enabled){removeIcon(key);continue;}
             CALayer *icon=iconLayer(key,b);
             if(icon&&key.path){CGRect box=CGPathGetBoundingBox(key.path);
-                icon.frame=centeredGlyphFrame(CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box)),MIN(box.size.width,box.size.height)*.5,b);
+                icon.frame=centeredGlyphFrame(CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box)),MIN(box.size.width,box.size.height)*.5,b,iconScaleFor(p,PadDpad));
             }
         }
         // Only suppress built-in glyph siblings when the exact known interleaved structure matches.
@@ -348,6 +442,7 @@ static void decorate(UIView *v){
             if(matches)for(int b=0;b<16;b++)if(symbolImage(b))children[3+b*2].hidden=YES;
         }
     }
+    cameraGuide(v,group,p,enabled);
     [CATransaction commit];
 }
 
@@ -357,8 +452,9 @@ static void decorate(UIView *v){
 @property(nonatomic,strong)NSMutableDictionary *draft;
 @property(nonatomic,strong)UIView *stage,*toolbar,*settings;
 @property(nonatomic,strong)UIButton *selectButton;
-@property(nonatomic,strong)UILabel *sizeLabel,*opacityLabel;
-@property(nonatomic,strong)UISlider *sizeSlider,*opacitySlider;
+@property(nonatomic,strong)UILabel *sizeLabel,*iconLabel,*opacityLabel,*guideLabel;
+@property(nonatomic,strong)UISlider *sizeSlider,*iconSlider,*opacitySlider;
+@property(nonatomic,strong)UISwitch *guideSwitch;
 @property(nonatomic,strong)NSMutableDictionary<NSNumber*,UIButton*> *grips;
 @property(nonatomic)int selected;
 - (instancetype)initWithPad:(UIView*)pad;
@@ -389,9 +485,10 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
                 [grip setTitle:@"" forState:UIControlStateNormal];
                 for(int dir=PadLeft;dir<=PadDown;dir++){UIImageView *iv=[[UIImageView alloc]initWithImage:symbolImage(dir)];iv.tag=800+dir;iv.contentMode=UIViewContentModeScaleAspectFit;iv.userInteractionEnabled=NO;[grip addSubview:iv];}
             }
+            if(b==PadStick){UIView *knob=[UIView new];knob.tag=703;knob.backgroundColor=[UIColor colorWithWhite:.08 alpha:.45];knob.layer.borderWidth=1;knob.layer.borderColor=[UIColor colorWithWhite:.65 alpha:.7].CGColor;knob.userInteractionEnabled=NO;[grip addSubview:knob];}
             UIImage *glyph=symbolImage(b);
             if(glyph){UIImageView *iv=[[UIImageView alloc]initWithImage:glyph];iv.tag=701;iv.contentMode=UIViewContentModeScaleAspectFit;iv.userInteractionEnabled=NO;[grip addSubview:iv];[grip setTitle:@"" forState:UIControlStateNormal];
-                UILabel *badge=[UILabel new];badge.tag=702;badge.text=controlName(b);badge.textColor=UIColor.whiteColor;badge.textAlignment=NSTextAlignmentCenter;badge.userInteractionEnabled=NO;[grip addSubview:badge];}[grip setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                if(b!=PadStick&&b!=PadCamera){UILabel *badge=[UILabel new];badge.tag=702;badge.text=controlName(b);badge.textColor=UIColor.whiteColor;badge.textAlignment=NSTextAlignmentCenter;badge.userInteractionEnabled=NO;[grip addSubview:badge];}}[grip setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             grip.titleLabel.font=[UIFont systemFontOfSize:12 weight:UIFontWeightBold];grip.backgroundColor=[UIColor colorWithWhite:.18 alpha:1];
             grip.layer.borderWidth=1;grip.layer.borderColor=[UIColor colorWithWhite:.65 alpha:1].CGColor;
             [grip addTarget:self action:@selector(selectGrip:) forControlEvents:UIControlEventTouchUpInside];
@@ -400,11 +497,15 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
         }
         _settings=[UIView new];[self addSubview:_settings];
         _selectButton=editorButton(@"Select",self,@selector(noop));_selectButton.showsMenuAsPrimaryAction=YES;[_settings addSubview:_selectButton];
-        _sizeLabel=[UILabel new];_opacityLabel=[UILabel new];
-        for(UILabel *l in @[_sizeLabel,_opacityLabel]){l.font=[UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];l.textColor=UIColor.whiteColor;[_settings addSubview:l];}
+        _sizeLabel=[UILabel new];_iconLabel=[UILabel new];_opacityLabel=[UILabel new];
+        for(UILabel *l in @[_sizeLabel,_iconLabel,_opacityLabel]){l.font=[UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];l.textColor=UIColor.whiteColor;[_settings addSubview:l];}
         _sizeSlider=[UISlider new];_sizeSlider.minimumValue=.6;_sizeSlider.maximumValue=1.45;_sizeSlider.minimumTrackTintColor=[UIColor colorWithRed:.35 green:.8 blue:.8 alpha:1];
-        _opacitySlider=[UISlider new];_opacitySlider.minimumValue=.2;_opacitySlider.maximumValue=1;
-        for(UISlider *s in @[_sizeSlider,_opacitySlider]){[s addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];[_settings addSubview:s];}
+        _iconSlider=[UISlider new];_iconSlider.minimumValue=.5;_iconSlider.maximumValue=1.5;_iconSlider.minimumTrackTintColor=[UIColor colorWithRed:.35 green:.8 blue:.8 alpha:1];
+        _sizeSlider.accessibilityLabel=@"Button size";_iconSlider.accessibilityLabel=@"Icon size";
+        _opacitySlider=[UISlider new];_opacitySlider.minimumValue=.2;_opacitySlider.maximumValue=1;_opacitySlider.accessibilityLabel=@"Opacity";
+        for(UISlider *s in @[_sizeSlider,_iconSlider,_opacitySlider]){[s addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];[_settings addSubview:s];}
+        _guideSwitch=[UISwitch new];_guideSwitch.accessibilityLabel=@"Show camera guide";[_guideSwitch addTarget:self action:@selector(guideChanged:) forControlEvents:UIControlEventValueChanged];[_settings addSubview:_guideSwitch];
+        _guideLabel=[UILabel new];_guideLabel.text=@"Show guide";_guideLabel.font=[UIFont systemFontOfSize:10 weight:UIFontWeightMedium];_guideLabel.textColor=UIColor.whiteColor;[_settings addSubview:_guideLabel];
         [self selectControl:PadY];
     }return self;
 }
@@ -415,21 +516,28 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
     _toolbar.frame=CGRectMake(8,4,w-16,34);
     CGFloat bw=(_toolbar.bounds.size.width-12)/3;
     for(NSUInteger i=0;i<_toolbar.subviews.count;i++)_toolbar.subviews[i].frame=CGRectMake(i*(bw+6),0,bw,34);
-    CGFloat availH=MAX(80,h-114),availW=w-12;CGRect sr=safeRect(_pad);
+    CGFloat availH=MAX(60,h-138),availW=w-12;CGRect sr=safeRect(_pad);
     CGFloat ratio=sr.size.width/MAX(1,sr.size.height);
     CGFloat sw=MIN(availW,availH*ratio),sh=sw/MAX(.1,ratio);
     _stage.frame=CGRectMake((w-sw)/2,40+(availH-sh)/2,sw,sh);
-    _settings.frame=CGRectMake(6,h-70,w-12,66);
+    _settings.frame=CGRectMake(6,h-92,w-12,88);
     CGFloat lw=MIN(125,_settings.bounds.size.width*.29),right=_settings.bounds.size.width-lw-6;
-    _selectButton.frame=CGRectMake(0,9,lw,46);
-    _sizeLabel.frame=CGRectMake(lw+6,0,82,14);
-    _sizeSlider.frame=CGRectMake(lw+86,0,MAX(44,right-80),28);
-    _opacityLabel.frame=CGRectMake(lw+6,32,82,14);
-    _opacitySlider.frame=CGRectMake(lw+86,27,MAX(44,right-80),28);
+    _selectButton.frame=CGRectMake(0,8,lw,36);
+    _guideLabel.frame=CGRectMake(0,45,lw,13);
+    _guideSwitch.transform=CGAffineTransformMakeScale(.72,.72);_guideSwitch.center=CGPointMake(lw*.35,72);
+    CGFloat labelW=MIN(110,MAX(84,right*.43)),sliderX=lw+6+labelW;
+    NSArray *labels=@[_sizeLabel,_iconLabel,_opacityLabel],*sliders=@[_sizeSlider,_iconSlider,_opacitySlider];
+    for(int j=0;j<3;j++){
+        ((UILabel*)labels[j]).frame=CGRectMake(lw+6,j*29+5,labelW,18);
+        ((UISlider*)sliders[j]).frame=CGRectMake(sliderX,j*29,MAX(44,_settings.bounds.size.width-sliderX-3),28);
+    }
     [self refresh];
 }
 - (void)selectControl:(int)b{
-    _selected=b;_sizeSlider.value=scaleFor(_draft,b);_opacitySlider.value=opacityFor(_draft,b);
+    _selected=b;_sizeSlider.value=scaleFor(_draft,b);_iconSlider.value=iconScaleFor(_draft,b);_opacitySlider.value=opacityFor(_draft,b);
+    _iconSlider.enabled=symbol(b)!=nil||b==PadDpad;
+    _guideSwitch.hidden=_guideLabel.hidden=(b!=PadCamera);_guideSwitch.on=guideEnabled(_draft);
+    _guideSwitch.enabled=layoutMode(_pad)==1||layoutMode(_pad)==3;_guideLabel.text=_guideSwitch.enabled?@"Show guide":@"3D only";
     [_selectButton setTitle:[NSString stringWithFormat:@"%@ ▾",controlName(b)] forState:UIControlStateNormal];
     __weak HUEditor *weak=self;
     NSMutableArray *actions=[NSMutableArray array];
@@ -443,7 +551,8 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
 - (void)updateSelected:(NSString*)k value:(CGFloat)value{
     NSString *key=keyFor(_selected);NSMutableDictionary *d=[item(_draft,_selected) mutableCopy];d[k]=@(value);_draft[key]=[d copy];[self refresh];
 }
-- (void)sliderChanged:(UISlider*)s{[self updateSelected:s==_sizeSlider?@"s":@"o" value:s.value];}
+- (void)sliderChanged:(UISlider*)s{[self updateSelected:s==_sizeSlider?@"s":s==_iconSlider?@"i":@"o" value:s.value];}
+- (void)guideChanged:(UISwitch*)sender{if(_selected==PadCamera)[self updateSelected:@"g" value:sender.on?1:0];}
 - (void)drag:(UIPanGestureRecognizer*)pan{
     if(CGRectIsEmpty(_stage.bounds))return;
     int b=(int)pan.view.tag;if(pan.state==UIGestureRecognizerStateBegan)[self selectControl:b];
@@ -462,13 +571,18 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
         grip.layer.cornerRadius=r;
         grip.layer.borderColor=(b==_selected?[UIColor colorWithRed:.35 green:.9 blue:.85 alpha:1]:[UIColor colorWithWhite:.65 alpha:1]).CGColor;
         grip.layer.borderWidth=b==_selected?2:1;
-        grip.backgroundColor=[UIColor colorWithWhite:.25 alpha:MAX(.25,opacityFor(_draft,b))];
+        grip.backgroundColor=[UIColor colorWithWhite:.25 alpha:1];
+        grip.alpha=(b==PadCamera&&!guideEnabled(_draft)&&b!=_selected)?.35:MAX(.20,opacityFor(_draft,b));
         grip.titleLabel.font=[UIFont systemFontOfSize:clamp(r*.55,8,15) weight:UIFontWeightBold];
         UIView *iv=[grip viewWithTag:701];if(iv){
             CGFloat extent=r;
+            if(b==PadStick){
+                extent=MIN(r,oldKnobR(_pad,sel_registerName("stickKnobR"))*scaleFor(_draft,b)*factor);
+                UIView *knob=[grip viewWithTag:703];knob.frame=CGRectMake(r-extent,r-extent,2*extent,2*extent);knob.layer.cornerRadius=extent;
+            }
             if(layoutMode(_pad)!=3&&(b==PadPlus||b==PadMinus))
                 extent=MIN(r,CGRectGetHeight(oldPill(_pad,sel_registerName("pillRect:"),b))*.5*scaleFor(_draft,b)*factor);
-            iv.frame=centeredGlyphFrame(CGPointMake(r,r),extent,b);
+            iv.frame=centeredGlyphFrame(CGPointMake(r,r),extent,b,iconScaleFor(_draft,b));
         }
         UILabel *badge=(UILabel*)[grip viewWithTag:702];if(badge){
             CGFloat fs=clamp(r*.32,6,12),h=fs*1.35,w=MAX(h,fs*(controlName(b).length+.65));
@@ -482,10 +596,11 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
             CGPoint c=CGPointMake(r,r);
             if(dir==PadLeft)c.x-=r*.56;else if(dir==PadRight)c.x+=r*.56;
             else if(dir==PadUp)c.y-=r*.56;else c.y+=r*.56;
-            [grip viewWithTag:800+dir].frame=centeredGlyphFrame(c,r*.39,dir);
+            [grip viewWithTag:800+dir].frame=centeredGlyphFrame(c,r*.39,dir,iconScaleFor(_draft,PadDpad));
         }
     }
-    _sizeLabel.text=[NSString stringWithFormat:@"Size %d%%",(int)round(scaleFor(_draft,_selected)*100)];
+    _sizeLabel.text=[NSString stringWithFormat:@"Button %d%%",(int)round(scaleFor(_draft,_selected)*100)];
+    _iconLabel.text=_iconSlider.enabled?[NSString stringWithFormat:@"Icon %d%%",(int)round(iconScaleFor(_draft,_selected)*100)]:@"No glyph";
     _opacityLabel.text=[NSString stringWithFormat:@"Opacity %d%%",(int)round(opacityFor(_draft,_selected)*100)];
 }
 - (void)resetDraft{[_draft removeAllObjects];[self selectControl:_selected];}
@@ -547,6 +662,7 @@ static BOOL signature(Class c,const char *name,const char *ret,unsigned argc){
     Method m=class_getInstanceMethod(c,sel_registerName(name));if(!m||method_getNumberOfArguments(m)!=argc)return NO;
     char *actual=method_copyReturnType(m);BOOL okay=actual&&strcmp(actual,ret)==0;free(actual);return okay;
 }
+static Ivar safeBitsIvar(Class c,const char *name){Ivar i=class_getInstanceVariable(c,name);if(!i)return NULL;const char *t=ivar_getTypeEncoding(i);ptrdiff_t o=ivar_getOffset(i);return t&&strcmp(t,@encode(uint64_t))==0&&o>=0&&(size_t)o+sizeof(uint64_t)<=class_getInstanceSize(c)?i:NULL;}
 static void install(unsigned retries){
     if(installed)return;Class c=NSClassFromString(@"DmGamepad");
     if(!c){if(retries)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/2),dispatch_get_main_queue(),^{install(retries-1);});return;}
@@ -569,8 +685,10 @@ static void install(unsigned retries){
     if(signature(c,"mobileCenter:",@encode(CGPoint),3)&&signature(c,"mobileRadius:",@encode(CGFloat),3)){
         HOOK("mobileCenter:",mobileCenter,oldMobileCenter);HOOK("mobileRadius:",mobileRadius,oldMobileRadius);
     }
+    buttonBitsIvar=safeBitsIvar(c,"_btnBits");faceBitsIvar=safeBitsIvar(c,"_faceBits");
+    if(buttonBitsIvar&&signature(c,"refresh",@encode(void),2)){HOOK("refresh",refreshHook,oldRefresh);}
     HOOK("layoutSubviews",layout,oldLayout);
 #undef HOOK
-    installed=YES;NSLog(@"[Hyrule Unbound] controller optical icon editor v5 loaded; DM_DS_SKIN=0 required");
+    installed=YES;NSLog(@"[Hyrule Unbound] action icon editor v6 loaded; DM_DS_SKIN=0 required");
 }
 __attribute__((constructor)) static void start(void){dispatch_async(dispatch_get_main_queue(),^{install(120);});}
