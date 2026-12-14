@@ -1,7 +1,7 @@
-name: Controller glyphs and gear editor v4
+name: Optically balanced controller glyphs v5
 on:
   push:
-    branches: [mobile-controls-livecontainer-icons-v4]
+    branches: [mobile-controls-livecontainer-balance-v5]
     paths:
       - 'experiments/livecontainer-controls/**'
       - '.github/workflows/hu-livecontainer-tweak.yml'
@@ -29,7 +29,7 @@ jobs:
           cp experiments/livecontainer-controls/HUControls.m out/
           cp LICENSE out/LICENSE.txt
           cat > out/INSTALL.txt <<'EOF'
-          Hyrule Unbound controller icon editor v4 (experimental)
+          Hyrule Unbound controller icon editor v5 (experimental)
           Target: oot-ios c742f96615d9, iPhone Duo, wide control region.
           NOT a game or IPA. No game resources included. Device testing required.
           Use only an app-specific LiveContainer Tweaks folder, never the global root.
@@ -41,8 +41,10 @@ jobs:
           Open the existing gear menu and tap Edit Layout. Drag a button or select
           it from the selector; use Size and Opacity sliders. Save / Lock persists
           the current pose profile, Reset restores defaults, Cancel discards changes.
-          Layouts saved by v2 and v3 are preserved. The editor stays inside the gear menu.
-          Updated semantic icons use SF Symbols plus an original sword glyph.
+          Layouts saved by v2, v3 and v4 are preserved. The editor stays inside the gear menu.
+          Updated semantic icons use SF Symbols plus original sword and shoulder glyphs.
+          Each glyph has its own optical-size ratio and trimmed alpha bounds.
+          Gameplay and editor previews share the same proportional icon sizing.
           No other fork's assets were extracted or copied.
           Edit Layout is disabled in Tap mode or unsupported control-region geometry.
           Exit the editor before changing folded/unfolded pose. The native gear and
@@ -55,6 +57,6 @@ jobs:
           shasum -a 256 out/HUControls.dylib > out/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: HUControls-LiveContainer-icons-v4
+          name: HUControls-LiveContainer-balanced-icons-v5
           path: out/
           if-no-files-found: error
