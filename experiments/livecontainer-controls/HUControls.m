@@ -8,7 +8,7 @@
 #include <string.h>
 #include <math.h>
 
-enum { PadA=0,PadB,PadX,PadY,PadLS,PadRS,PadL,PadR,PadZL,PadZR,PadPlus,PadMinus,PadLeft,PadUp,PadRight,PadDown,PadStick,PadDpad,PadCamera,PadCount,PadSprint };
+enum { PadA=0,PadB,PadX,PadY,PadLS,PadRS,PadL,PadR,PadZL,PadZR,PadPlus,PadMinus,PadLeft,PadUp,PadRight,PadDown,PadStick,PadDpad,PadCamera,PadCombo,PadCount,PadSprint };
 typedef struct { CGRect game,controls; BOOL separated,topSafeOnly,customPicture,folded; CGFloat foldTop; } HULayout;
 static CGPoint (*oldDrop)(id,SEL,int),(*oldFace)(id,SEL,int),(*oldClick)(id,SEL,int),(*oldMobileCenter)(id,SEL,int);
 static CGPoint (*oldStick)(id,SEL),(*oldDpad)(id,SEL),(*oldCenter)(id,SEL);
@@ -18,7 +18,11 @@ static CGFloat (*oldDistance)(id,SEL,int,CGPoint);
 static int (*oldBtnAt)(id,SEL,CGPoint);
 static void (*oldLayout)(id,SEL),(*oldArrange)(id,SEL,HULayout);
 static BOOL installed=NO;
-static char poseKey,editorKey,guideKey,holdKey;
+static char poseKey,editorKey,guideKey,holdKey,inputKey;
+static BOOL inputHooksReady=NO;
+static Ivar ownerIvar,padOffIvar;
+static void (*oldRecompute)(id,SEL),(*oldReset)(id,SEL);
+static void (*oldBegan)(id,SEL,NSSet*,UIEvent*),(*oldMoved)(id,SEL,NSSet*,UIEvent*),(*oldEnded)(id,SEL,NSSet*,UIEvent*),(*oldCancelled)(id,SEL,NSSet*,UIEvent*);
 static void (*oldRefresh)(id,SEL);
 static Ivar buttonBitsIvar,faceBitsIvar;
 static NSString *const prefsKey=@"HUControls.Editor.v2";
@@ -47,10 +51,10 @@ static BOOL active(id v){
 }
 static NSString *keyFor(int b){return [NSString stringWithFormat:@"%d",b];}
 static NSString *controlName(int b){
-    static NSArray *names; if(!names)names=@[@"A",@"B",@"X",@"Y",@"L3",@"R3",@"L",@"R",@"ZL",@"ZR",@"+",@"−",@"←",@"↑",@"→",@"↓",@"Move",@"D-pad",@"Camera guide"];
+    static NSArray *names; if(!names)names=@[@"A",@"B",@"X",@"Y",@"L3",@"R3",@"L",@"R",@"ZL",@"ZR",@"+",@"−",@"←",@"↑",@"→",@"↓",@"Move",@"D-pad",@"Camera guide",@"Shield combo"];
     return b>=0&&b<PadCount?names[b]:@"?";
 }
-static NSArray<NSNumber *> *editableButtons(void){return @[@(PadStick),@(PadCamera),@(PadDpad),@0,@1,@2,@3,@6,@7,@8,@9,@10,@11,@4,@5];}
+static NSArray<NSNumber *> *editableButtons(void){return @[@(PadStick),@(PadCamera),@(PadCombo),@(PadDpad),@0,@1,@2,@3,@6,@7,@8,@9,@10,@11,@4,@5];}
 static NSDictionary *posePrefs(id v){
     if(!allPrefs){id raw=[NSUserDefaults.standardUserDefaults objectForKey:prefsKey];allPrefs=[raw isKindOfClass:NSDictionary.class]?raw:@{};}
     id d=allPrefs[pose(v)]; return [d isKindOfClass:NSDictionary.class]?d:@{};
@@ -74,6 +78,7 @@ static CGPoint normDefault(id v,int b){
     switch(b){
         case PadStick:return CGPointMake(.23,.76);
         case PadCamera:return CGPointMake(.60,.25);
+        case PadCombo:return CGPointMake(.57,.65);
         case PadDpad:return CGPointMake(.23,.31);
         case PadL:return CGPointMake(.73,.24);
         case PadR:return CGPointMake(.91,.24);
@@ -95,7 +100,7 @@ static CGPoint normDefault(id v,int b){
 static CGFloat baseRadius(id v,int b){
     CGFloat u=metric(v,"u");
     if(b==PadStick)return oldStickR(v,sel_registerName("stickR:"),0);
-    if(b==PadCamera)return MIN(safeRect(v).size.width,safeRect(v).size.height)*.053;
+    if(b==PadCamera||b==PadCombo)return MIN(safeRect(v).size.width,safeRect(v).size.height)*(b==PadCombo?.058:.053);
     if(b==PadDpad)return oldDpadR(v,sel_registerName("dpadR"));
     if(layoutMode(v)==3&&oldMobileRadius&&b>=0&&b<=PadMinus)return oldMobileRadius(v,sel_registerName("mobileRadius:"),b);
     if(b==PadL||b==PadR||b==PadZL||b==PadZR)return oldDropR(v,sel_registerName("dropR:"),b);
@@ -167,7 +172,7 @@ static int btnAt(id v,SEL s,CGPoint p){
 static NSString *symbol(int b) {
     switch(b){
         case PadA:case PadB:case PadX:case PadY:case PadL:case PadR:case PadZL:case PadZR:
-        case PadRS:case PadStick:case PadCamera:case PadSprint:return @"action";
+        case PadRS:case PadStick:case PadCamera:case PadCombo:case PadSprint:return @"action";
         case PadPlus:return @"line.3.horizontal";
         case PadMinus:return @"map";
         case PadLeft:return @"arrowtriangle.left.fill";
@@ -187,6 +192,7 @@ static CGFloat glyphFraction(int b){
         case PadR:case PadL:return .47;
         case PadStick:return .40;
         case PadCamera:case PadRS:return .44;
+        case PadCombo:return .48;
         case PadSprint:return .45;
         case PadPlus:return .36;
         case PadMinus:return .41;
@@ -270,6 +276,11 @@ static void drawActionGlyph(CGContextRef g,int b){
     case PadB: 
         CGContextBeginPath(g);CGContextMoveToPoint(g,48,25);CGContextAddLineToPoint(g,48,52);CGContextMoveToPoint(g,38,42);CGContextAddLineToPoint(g,48,52);CGContextAddLineToPoint(g,58,42);CGContextMoveToPoint(g,28,52);CGContextAddLineToPoint(g,28,66);CGContextAddQuadCurveToPoint(g,28,69,32,69);CGContextAddLineToPoint(g,64,69);CGContextAddQuadCurveToPoint(g,68,69,68,66);CGContextAddLineToPoint(g,68,52);CGContextStrokePath(g);
         break;
+    case PadCombo:
+        CGContextBeginPath(g);CGContextMoveToPoint(g,43,22);CGContextAddLineToPoint(g,63,29);CGContextAddLineToPoint(g,63,48);
+        CGContextAddQuadCurveToPoint(g,63,60,43,70);CGContextAddQuadCurveToPoint(g,23,60,23,48);CGContextAddLineToPoint(g,23,29);CGContextClosePath(g);CGContextStrokePath(g);
+        CGContextBeginPath(g);CGContextMoveToPoint(g,28,73);CGContextAddLineToPoint(g,70,31);CGContextMoveToPoint(g,62,31);CGContextAddLineToPoint(g,70,31);CGContextAddLineToPoint(g,70,39);
+        CGContextMoveToPoint(g,30,60);CGContextAddLineToPoint(g,41,71);CGContextStrokePath(g);break;
     case PadZL: 
         CGContextBeginPath(g);CGContextMoveToPoint(g,48,25);CGContextAddLineToPoint(g,66,32);CGContextAddLineToPoint(g,66,48);CGContextAddQuadCurveToPoint(g,66,61,48,71);CGContextAddQuadCurveToPoint(g,30,61,30,48);CGContextAddLineToPoint(g,30,32);CGContextClosePath(g);CGContextStrokePath(g);
         CGContextStrokeEllipseInRect(g,CGRectMake(40,38,16,16));
@@ -326,6 +337,172 @@ static CALayer *iconLayer(CAShapeLayer *key,int b){
 static void removeIcon(CAShapeLayer *key){
     for(CALayer *l in [key.sublayers copy])if([l.name isEqualToString:@"HUActionIcon"])[l removeFromSuperlayer];
 }
+// Supported DmGamepad versions (c742f96615d9 and the checked mobile source)
+// use _owner: NSMapTable<UITouch *, NSNumber *> with C_BTN=4 and key << 8.
+// In recompute the C_BTN branch never sends a touch message to the key.
+// Temporary non-touch tokens are inserted only during recompute, then removed;
+// normal touches, keyboard, controller, sticks and gameplay mappings are preserved.
+typedef NS_ENUM(NSInteger, HUComboMode){HUComboOff=0,HUComboJump,HUComboAttack,HUComboChord,HUComboSequence};
+static NSString *const zlLockPref=@"HUControls.Input.v7.ZLToggle";
+static NSString *const comboPref=@"HUControls.Input.v7.Combo";
+static BOOL lockEnabled(void){id n=[NSUserDefaults.standardUserDefaults objectForKey:zlLockPref];return n?[n boolValue]:YES;}
+static HUComboMode comboMode(void){NSInteger m=[NSUserDefaults.standardUserDefaults integerForKey:comboPref];return m>=HUComboOff&&m<=HUComboSequence?(HUComboMode)m:HUComboOff;}
+static NSArray<NSString*> *comboNames(void){return @[@"Off",@"ZL + X (shield jump)",@"ZL + Y (shield attack)",@"ZL + X + Y (together)",@"ZL + X, then Y (experimental)"];}
+@interface HUInputState : NSObject
+@property(nonatomic,weak) UIView *pad;
+@property(nonatomic,strong) NSMutableSet<UITouch*> *managed;
+@property(nonatomic,strong) UITouch *zlTouch;
+@property(nonatomic) NSTimeInterval zlDown;
+@property(nonatomic) BOOL locked,momentary,unlockedOnDown;
+@property(nonatomic) uint64_t comboMask;
+@property(nonatomic) NSUInteger sequence;
+@property(nonatomic,strong) NSArray<NSObject*> *tokens;
+@property(nonatomic,strong) UIButton *comboButton;
+@property(nonatomic,weak) CAShapeLayer *zlShape;
+@property(nonatomic,strong) UIColor *normalStroke;
+@property(nonatomic) CGFloat normalWidth;
+@property(nonatomic) BOOL visualLocked;
+@property(nonatomic,strong) id resignObserver,windowObserver;
+@end
+@implementation HUInputState
+- (void)dealloc{if(_resignObserver)[NSNotificationCenter.defaultCenter removeObserver:_resignObserver];if(_windowObserver)[NSNotificationCenter.defaultCenter removeObserver:_windowObserver];}
+@end
+static void updateZLVisual(HUInputState *h){
+    CAShapeLayer *shape=h.zlShape;if(!shape)return;
+    [CATransaction begin];[CATransaction setDisableActions:YES];
+    if(h.locked){
+        shape.strokeColor=[UIColor colorWithRed:.32 green:.88 blue:.65 alpha:1].CGColor;
+        shape.lineWidth=2.5;h.visualLocked=YES;
+    }else if(h.visualLocked){shape.strokeColor=h.normalStroke.CGColor;shape.lineWidth=h.normalWidth;h.visualLocked=NO;}
+    [CATransaction commit];
+}
+static HUInputState *inputState(UIView *v,BOOL create){
+    HUInputState *h=objc_getAssociatedObject(v,&inputKey);
+    if(!h&&create){
+        h=[HUInputState new];h.pad=v;h.managed=[NSMutableSet set];
+        NSMutableArray *tokens=[NSMutableArray array];for(int b=0;b<=PadMinus;b++)[tokens addObject:[NSObject new]];h.tokens=tokens;
+        objc_setAssociatedObject(v,&inputKey,h,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak UIView *weak=v;
+        h.resignObserver=[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+            (void)note;UIView *pad=weak;if(pad)resetPad(pad);
+        }];
+        h.windowObserver=[NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidResignKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){UIView *pad=weak;if(pad&&note.object==pad.window)resetPad(pad);}];
+    }
+    return h;
+}
+static BOOL padOff(id v){
+    if(!padOffIvar)return NO;
+    BOOL b=NO;const unsigned char *obj=(const unsigned char *)(__bridge void *)v;memcpy(&b,obj+ivar_getOffset(padOffIvar),sizeof(b));return b;
+}
+static NSMapTable *nativeOwner(id v){
+    if(!ownerIvar)return nil;id map=object_getIvar(v,ownerIvar);return [map isKindOfClass:NSMapTable.class]?map:nil;
+}
+static BOOL inputActive(UIView *v){
+    return inputHooksReady&&v.window&&active(v)&&layoutMode(v)!=2&&!padOff(v)&&!objc_getAssociatedObject(v,&editorKey)&&nativeOwner(v)!=nil;
+}
+static void updateComboVisual(HUInputState *h){
+    UIButton *button=h.comboButton;if(!button)return;
+    button.layer.borderColor=(h.comboMask?[UIColor colorWithRed:.32 green:.88 blue:.65 alpha:1]:[UIColor colorWithWhite:.8 alpha:.66]).CGColor;
+    button.layer.borderWidth=h.comboMask?2.5:1.5;
+}
+static void clearInput(HUInputState *h){
+    if(!h)return;h.locked=NO;h.momentary=NO;h.unlockedOnDown=NO;h.zlTouch=nil;[h.managed removeAllObjects];h.comboMask=0;h.sequence++;
+    updateZLVisual(h);updateComboVisual(h);
+}
+static void recomputeHook(id v,SEL s){
+    HUInputState *h=inputState(v,NO);
+    uint64_t mask=h.comboMask;if(h.locked||h.momentary)mask|=1ull<<PadZL;
+    if(!mask||!inputActive(v)){oldRecompute(v,s);return;}
+    NSMapTable *owner=nativeOwner(v);if(!owner){oldRecompute(v,s);return;}
+    // Exact native C_BTN encoding for the two source variants audited above.
+    NSMutableArray *added=[NSMutableArray arrayWithCapacity:3];
+    for(int b=0;b<=PadMinus;b++)if(mask&(1ull<<b)){
+        NSObject *token=h.tokens[b];[owner setObject:@(4ull|((uint64_t)b<<8)) forKey:token];[added addObject:token];
+    }
+    @try{oldRecompute(v,s);}@finally{for(id token in added)[owner removeObjectForKey:token];}
+}
+static void resetHook(id v,SEL s){clearInput(inputState(v,NO));oldReset(v,s);}
+static void inputBegan(id v,SEL s,NSSet *ts,UIEvent *e){
+    if(!inputActive(v)){oldBegan(v,s,ts,e);return;}
+    HUInputState *h=inputState(v,YES);NSMutableSet *native=[ts mutableCopy];
+    for(UITouch *t in ts){
+        CGPoint p=[t locationInView:v];
+        if(!CGRectContainsPoint(safeRect(v),p)||btnAt(v,sel_registerName("btnAt:"),p)!=PadZL)continue;
+        [native removeObject:t];[h.managed addObject:t];
+        if(h.zlTouch)continue;
+        h.zlTouch=t;h.zlDown=t.timestamp;h.unlockedOnDown=h.locked;
+        if(h.locked){h.locked=NO;h.momentary=NO;}else h.momentary=YES;
+    }
+    oldBegan(v,s,native,e);updateZLVisual(h);
+}
+static void inputMoved(id v,SEL s,NSSet *ts,UIEvent *e){
+    HUInputState *h=inputState(v,NO);if(!h.managed.count){oldMoved(v,s,ts,e);return;}
+    NSMutableSet *native=[ts mutableCopy];[native minusSet:h.managed];oldMoved(v,s,native,e);
+}
+static void inputEnd(id v,SEL s,NSSet *ts,UIEvent *e,BOOL cancelled){
+    HUInputState *h=inputState(v,NO);NSMutableSet *native=[ts mutableCopy];
+    if(h.managed.count)for(UITouch *t in ts){
+        if(![h.managed containsObject:t])continue;
+        [native removeObject:t];[h.managed removeObject:t];
+        if(t==h.zlTouch){
+            if(!cancelled&&inputActive(v)&&!h.unlockedOnDown&&lockEnabled()&&t.timestamp-h.zlDown<.30)h.locked=YES;
+            h.momentary=NO;h.zlTouch=nil;h.unlockedOnDown=NO;
+            if(cancelled)h.locked=NO;
+        }
+    }
+    if(cancelled)oldCancelled(v,s,native,e);else oldEnded(v,s,native,e);
+    updateZLVisual(h);
+}
+static void inputEnded(id v,SEL s,NSSet *ts,UIEvent *e){inputEnd(v,s,ts,e,NO);}
+static void inputCancelled(id v,SEL s,NSSet *ts,UIEvent *e){inputEnd(v,s,ts,e,YES);}
+static void republish(UIView *v){if(oldRecompute)recomputeHook(v,sel_registerName("recompute"));}
+static void startCombo(UIView *v){
+    if(!inputActive(v)||comboMode()==HUComboOff)return;
+    HUInputState *h=inputState(v,YES);HUComboMode mode=comboMode();NSUInteger serial=++h.sequence;
+    const uint64_t zl=1ull<<PadZL,x=1ull<<PadX,y=1ull<<PadY;
+    h.comboMask=zl|(mode==HUComboAttack?y:mode==HUComboChord?(x|y):x);
+    republish(v);updateComboVisual(h);
+    if(mode==HUComboSequence){
+        // Optional bounded one-shot timing experiment: 140ms jump, then 160ms attack.
+        __weak UIView *weak=v;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.14*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            UIView *p=weak;HUInputState *a=p?inputState(p,NO):nil;if(!a||a.sequence!=serial||!inputActive(p))return;
+            a.comboMask=zl|y;republish(p);updateComboVisual(a);
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.30*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            UIView *p=weak;HUInputState *a=p?inputState(p,NO):nil;if(!a||a.sequence!=serial)return;
+            a.comboMask=0;republish(p);updateComboVisual(a);
+        });
+    }
+}
+static void stopCombo(UIView *v,BOOL cancelled){
+    HUInputState *h=inputState(v,NO);if(!h)return;
+    if(!cancelled&&comboMode()==HUComboSequence)return;
+    h.sequence++;h.comboMask=0;republish(v);updateComboVisual(h);
+}
+static void layoutCombo(UIView *v){
+    HUInputState *h=inputState(v,inputHooksReady);if(!h)return;
+    BOOL enabled=inputActive(v)&&comboMode()!=HUComboOff;
+    if(!enabled){if(h.comboMask){h.sequence++;h.comboMask=0;republish(v);}h.comboButton.hidden=YES;return;}
+    if(!h.comboButton){
+        UIButton *button=[UIButton buttonWithType:UIButtonTypeCustom];button.exclusiveTouch=NO;
+        button.multipleTouchEnabled=NO;button.backgroundColor=[UIColor colorWithWhite:.08 alpha:.74];
+        UIImageView *iv=[[UIImageView alloc]initWithImage:symbolImage(PadCombo)];iv.tag=701;iv.contentMode=UIViewContentModeScaleAspectFit;iv.userInteractionEnabled=NO;[button addSubview:iv];
+        UILabel *badge=[UILabel new];badge.tag=702;badge.text=@"Combo";badge.textColor=UIColor.whiteColor;badge.font=[UIFont systemFontOfSize:7 weight:UIFontWeightSemibold];badge.textAlignment=NSTextAlignmentCenter;badge.userInteractionEnabled=NO;badge.layer.borderWidth=.7;badge.layer.borderColor=[UIColor colorWithWhite:.8 alpha:.75].CGColor;badge.backgroundColor=[UIColor colorWithWhite:.07 alpha:.9];badge.clipsToBounds=YES;[button addSubview:badge];
+        __weak UIView *weak=v;
+        [button addAction:[UIAction actionWithHandler:^(UIAction *a){(void)a;UIView *p=weak;if(p)startCombo(p);}] forControlEvents:UIControlEventTouchDown];
+        [button addAction:[UIAction actionWithHandler:^(UIAction *a){(void)a;UIView *p=weak;if(p)stopCombo(p,NO);}] forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside];
+        [button addAction:[UIAction actionWithHandler:^(UIAction *a){(void)a;UIView *p=weak;if(p)stopCombo(p,YES);}] forControlEvents:UIControlEventTouchCancel];
+        [v addSubview:button];h.comboButton=button;
+    }
+    UIButton *button=h.comboButton;button.hidden=NO;button.accessibilityLabel=comboNames()[comboMode()];
+    NSDictionary *p=posePrefs(v);CGFloat r=radius(v,PadCombo,p);CGPoint c=coord(v,PadCombo);
+    button.bounds=CGRectMake(0,0,2*r,2*r);button.center=c;button.layer.cornerRadius=r;button.alpha=opacityFor(p,PadCombo);
+    [button viewWithTag:701].frame=centeredGlyphFrame(CGPointMake(r,r),r,PadCombo,iconScaleFor(p,PadCombo));
+    UILabel *badge=(UILabel*)[button viewWithTag:702];CGFloat fs=MAX(6,r*.25),w=fs*3.6,ht=fs*1.45;
+    badge.font=[UIFont systemFontOfSize:fs weight:UIFontWeightSemibold];badge.frame=CGRectMake(r*1.68-w/2,r*1.74-ht/2,w,ht);badge.layer.cornerRadius=ht*.24;
+    updateComboVisual(h);
+}
 // A's sprint animation is cosmetic: observe the existing native held-button
 // state only when the expected ivar is present; never modify game input.
 @interface HUHoldState : NSObject
@@ -353,6 +530,7 @@ static uint64_t readBits(id v,Ivar field){
 }
 static void refreshHook(id v,SEL s){
     oldRefresh(v,s);
+    updateZLVisual(inputState(v,NO));
     HUHoldState *h=objc_getAssociatedObject(v,&holdKey);
     if(!h||!h.icon||!buttonBitsIvar)return;
     BOOL pressed=((readBits(v,buttonBitsIvar)|readBits(v,faceBitsIvar)) & (1ull<<PadA))!=0;
@@ -397,6 +575,7 @@ static void decorate(UIView *v){
         if(b<0||![label.superlayer isKindOfClass:CAShapeLayer.class])continue;
         CAShapeLayer *key=(CAShapeLayer*)label.superlayer;
         if(b==PadA)group=key.superlayer;
+        if(b==PadZL&&inputHooksReady){HUInputState *h=inputState(v,YES);if(h.zlShape!=key){h.zlShape=key;h.normalStroke=key.strokeColor?[UIColor colorWithCGColor:key.strokeColor]:nil;h.normalWidth=key.lineWidth;h.visualLocked=NO;}updateZLVisual(h);}
         if(!enabled){removeIcon(key);key.opacity=1;if(b==PadA){HUHoldState *h=objc_getAssociatedObject(v,&holdKey);h.icon=nil;h.pressed=NO;h.sprint=NO;h.serial++;}continue;}
         key.opacity=opacityFor(p,b);
         CGPoint c=coord(v,b);CGFloat r=radius(v,b,p);
@@ -572,7 +751,7 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
         grip.layer.borderColor=(b==_selected?[UIColor colorWithRed:.35 green:.9 blue:.85 alpha:1]:[UIColor colorWithWhite:.65 alpha:1]).CGColor;
         grip.layer.borderWidth=b==_selected?2:1;
         grip.backgroundColor=[UIColor colorWithWhite:.25 alpha:1];
-        grip.alpha=(b==PadCamera&&!guideEnabled(_draft)&&b!=_selected)?.35:MAX(.20,opacityFor(_draft,b));
+        grip.alpha=((b==PadCamera&&!guideEnabled(_draft))||(b==PadCombo&&comboMode()==HUComboOff))&&b!=_selected?.35:MAX(.20,opacityFor(_draft,b));
         grip.titleLabel.font=[UIFont systemFontOfSize:clamp(r*.55,8,15) weight:UIFontWeightBold];
         UIView *iv=[grip viewWithTag:701];if(iv){
             CGFloat extent=r;
@@ -644,18 +823,39 @@ static void addEditorMenu(UIView *pad){
                 dispatch_async(dispatch_get_main_queue(),^{UIView *target=weakPad;if(target)openEditor(target);});
             }];
         if(!enabled)action.attributes=UIMenuElementAttributesDisabled;
-        completion(@[action]);
+        BOOL canInput=enabled&&current&&inputHooksReady&&nativeOwner(current)!=nil&&!padOff(current);
+        UIAction *lock=[UIAction actionWithTitle:@"ZL Target Lock" image:[UIImage systemImageNamed:@"lock.shield"] identifier:@"org.hyruleunbound.zl-lock" handler:^(UIAction *a){
+            (void)a;UIView *target=weakPad;if(!target)return;
+            [NSUserDefaults.standardUserDefaults setBool:!lockEnabled() forKey:zlLockPref];resetPad(target);[target setNeedsLayout];
+        }];
+        lock.state=lockEnabled()?UIMenuElementStateOn:UIMenuElementStateOff;
+        if(!canInput)lock.attributes=UIMenuElementAttributesDisabled;
+        NSMutableArray *modes=[NSMutableArray array];
+        NSArray *names=comboNames();
+        for(NSInteger i=0;i<names.count;i++){
+            NSInteger choice=i;
+            UIAction *mode=[UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(UIAction *a){
+                (void)a;UIView *target=weakPad;if(!target)return;
+                [NSUserDefaults.standardUserDefaults setInteger:choice forKey:comboPref];resetPad(target);[target setNeedsLayout];
+            }];
+            mode.state=comboMode()==choice?UIMenuElementStateOn:UIMenuElementStateOff;
+            if(!canInput)mode.attributes=UIMenuElementAttributesDisabled;
+            [modes addObject:mode];
+        }
+        UIMenu *combo=[UIMenu menuWithTitle:@"Shield Combo" image:[UIImage systemImageNamed:@"shield.lefthalf.filled"] identifier:@"org.hyruleunbound.combo-mode" options:UIMenuOptionsSingleSelection children:modes];
+        completion(@[action,lock,combo]);
     }];
     UIMenu *section=[UIMenu menuWithTitle:@"" image:nil identifier:sectionID options:UIMenuOptionsDisplayInline children:@[deferred]];
     gear.menu=[native menuByReplacingChildren:[@[section] arrayByAddingObjectsFromArray:native.children]];
 }
 static void layout(id v,SEL s){
-    oldLayout(v,s);UIView *pad=v;decorate(pad);
+    oldLayout(v,s);UIView *pad=v;decorate(pad);layoutCombo(pad);
     addEditorMenu(pad);
     HUEditor *editor=objc_getAssociatedObject(pad,&editorKey);
     BOOL enabled=active(pad)&&layoutMode(pad)!=2;
     if(editor&&(!enabled||![editor.profile isEqual:pose(pad)])){[editor cancel];editor=nil;}
     if(editor){editor.frame=safeRect(pad);[pad bringSubviewToFront:editor];}
+    else if(inputHooksReady){Class gearClass=NSClassFromString(@"DmMenuButton");for(UIView *view in [pad.subviews copy])if([view isKindOfClass:gearClass])[pad bringSubviewToFront:view];}
 }
 
 static BOOL signature(Class c,const char *name,const char *ret,unsigned argc){
@@ -663,6 +863,17 @@ static BOOL signature(Class c,const char *name,const char *ret,unsigned argc){
     char *actual=method_copyReturnType(m);BOOL okay=actual&&strcmp(actual,ret)==0;free(actual);return okay;
 }
 static Ivar safeBitsIvar(Class c,const char *name){Ivar i=class_getInstanceVariable(c,name);if(!i)return NULL;const char *t=ivar_getTypeEncoding(i);ptrdiff_t o=ivar_getOffset(i);return t&&strcmp(t,@encode(uint64_t))==0&&o>=0&&(size_t)o+sizeof(uint64_t)<=class_getInstanceSize(c)?i:NULL;}
+static Ivar verifiedField(Class c,const char *name,const char *type,size_t bytes){
+    Ivar i=class_getInstanceVariable(c,name);if(!i)return NULL;
+    const char *t=ivar_getTypeEncoding(i);ptrdiff_t o=ivar_getOffset(i);
+    return t&&strcmp(t,type)==0&&o>=0&&(size_t)o+bytes<=class_getInstanceSize(c)?i:NULL;
+}
+static BOOL ownTouchMethod(Class c,const char *name){
+    Method m=class_getInstanceMethod(c,sel_registerName(name));
+    if(!m||!signature(c,name,@encode(void),4))return NO;
+    char *arg1=method_copyArgumentType(m,2),*arg2=method_copyArgumentType(m,3);
+    BOOL okay=arg1&&arg1[0]=='@'&&arg2&&arg2[0]=='@';free(arg1);free(arg2);return okay;
+}
 static void install(unsigned retries){
     if(installed)return;Class c=NSClassFromString(@"DmGamepad");
     if(!c){if(retries)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/2),dispatch_get_main_queue(),^{install(retries-1);});return;}
@@ -686,9 +897,18 @@ static void install(unsigned retries){
         HOOK("mobileCenter:",mobileCenter,oldMobileCenter);HOOK("mobileRadius:",mobileRadius,oldMobileRadius);
     }
     buttonBitsIvar=safeBitsIvar(c,"_btnBits");faceBitsIvar=safeBitsIvar(c,"_faceBits");
+    ownerIvar=verifiedField(c,"_owner","@\"NSMapTable\"",sizeof(void*));
+    padOffIvar=verifiedField(c,"_padOff",@encode(BOOL),sizeof(BOOL));
+    if(ownerIvar&&padOffIvar&&buttonBitsIvar&&faceBitsIvar&&signature(c,"recompute",@encode(void),2)&&signature(c,"reset",@encode(void),2)&&signature(c,"refresh",@encode(void),2)&&
+        ownTouchMethod(c,"touchesBegan:withEvent:")&&ownTouchMethod(c,"touchesMoved:withEvent:")&&ownTouchMethod(c,"touchesEnded:withEvent:")&&ownTouchMethod(c,"touchesCancelled:withEvent:")){
+        HOOK("recompute",recomputeHook,oldRecompute);HOOK("reset",resetHook,oldReset);
+        HOOK("touchesBegan:withEvent:",inputBegan,oldBegan);HOOK("touchesMoved:withEvent:",inputMoved,oldMoved);
+        HOOK("touchesEnded:withEvent:",inputEnded,oldEnded);HOOK("touchesCancelled:withEvent:",inputCancelled,oldCancelled);
+        inputHooksReady=YES;
+    }
     if(buttonBitsIvar&&signature(c,"refresh",@encode(void),2)){HOOK("refresh",refreshHook,oldRefresh);}
     HOOK("layoutSubviews",layout,oldLayout);
 #undef HOOK
-    installed=YES;NSLog(@"[Hyrule Unbound] action icon editor v6 loaded; DM_DS_SKIN=0 required");
+    installed=YES;NSLog(@"[Hyrule Unbound] action icon editor v7 loaded; DM_DS_SKIN=0 required");
 }
 __attribute__((constructor)) static void start(void){dispatch_async(dispatch_get_main_queue(),^{install(120);});}
