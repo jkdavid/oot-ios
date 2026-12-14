@@ -177,6 +177,62 @@ static NSString *symbol(int b) {
         default:return nil;
     }
 }
+// Visible glyph extent / available button diameter. Source-image padding is removed
+// once at rasterization so different SF Symbol aspect ratios have comparable weights.
+static CGFloat glyphFraction(int b){
+    switch(b){
+        case PadY:return .53;
+        case PadA:case PadB:return .45;
+        case PadX:return .43;
+        case PadZL:return .46;
+        case PadZR:return .47;
+        case PadR:return .43;
+        case PadL:return .46;
+        case PadPlus:return .39;
+        case PadMinus:return .44;
+        case PadLeft:case PadUp:case PadRight:case PadDown:return .38;
+        default:return .43;
+    }
+}
+static CGFloat glyphRadiusExtent(id v,int b,CGFloat r){
+    if(layoutMode(v)!=3&&(b==PadPlus||b==PadMinus))
+        return MIN(r,CGRectGetHeight(pill(v,sel_registerName("pillRect:"),b))*.5);
+    return r;
+}
+static CGRect centeredGlyphFrame(CGPoint c,CGFloat r,int b){
+    CGFloat size=MAX(3,2*r*glyphFraction(b));
+    return CGRectMake(c.x-size*.5,c.y-size*.5,size,size);
+}
+// Trim transparent margin exactly once, preserving anti-aliasing with a small pixel
+// gutter. Cropping the same normalized bitmap that was scanned avoids orientation
+// mismatches between CoreGraphics pixel rows and image coordinates.
+static UIImage *tightGlyph(UIImage *img){
+    CGImageRef cg=img.CGImage;if(!cg)return img;
+    size_t w=CGImageGetWidth(cg),h=CGImageGetHeight(cg);
+    if(!w||!h||w>512||h>512)return img;
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx=CGBitmapContextCreate(NULL,w,h,8,w*4,cs,kCGBitmapByteOrder32Big|kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);if(!ctx)return img;
+    CGContextDrawImage(ctx,CGRectMake(0,0,w,h),cg);
+    const unsigned char *pixels=CGBitmapContextGetData(ctx);
+    size_t xmin=w,ymin=h,xmax=0,ymax=0;BOOL found=NO;
+    if(pixels)for(size_t y=0;y<h;y++)for(size_t x=0;x<w;x++){
+        if(pixels[4*(y*w+x)+3]<24)continue;
+        found=YES;xmin=MIN(xmin,x);xmax=MAX(xmax,x);ymin=MIN(ymin,y);ymax=MAX(ymax,y);
+    }
+    UIImage *result=img;
+    if(found){
+        xmin=xmin>1?xmin-1:0;ymin=ymin>1?ymin-1:0;
+        xmax=MIN(w-1,xmax+1);ymax=MIN(h-1,ymax+1);
+        CGImageRef bitmap=CGBitmapContextCreateImage(ctx);
+        if(bitmap){
+            CGImageRef crop=CGImageCreateWithImageInRect(bitmap,CGRectMake(xmin,ymin,xmax-xmin+1,ymax-ymin+1));
+            if(crop){result=[UIImage imageWithCGImage:crop scale:img.scale orientation:UIImageOrientationUp];CGImageRelease(crop);}
+            CGImageRelease(bitmap);
+        }
+    }
+    CGContextRelease(ctx);return result;
+}
 static UIImage *symbolImage(int b) {
     static NSMutableDictionary<NSNumber*,UIImage*> *cache;
     if(!cache)cache=[NSMutableDictionary dictionary];
@@ -220,7 +276,7 @@ static UIImage *symbolImage(int b) {
         CGSize z=CGSizeMake(white.size.width*f,white.size.height*f);
         [white drawInRect:CGRectMake((48-z.width)/2,(48-z.height)/2,z.width,z.height)];
     }];
-    if(rendered)cache[@(b)]=rendered;
+    if(rendered){rendered=tightGlyph(rendered);cache[@(b)]=rendered;}
     return rendered;
 }
 static void collectLabels(CALayer *l,NSMutableArray<CATextLayer*> *out,int depth) {
@@ -259,12 +315,13 @@ static void decorate(UIView *v){
         if(b<=PadY||b==PadLS||b==PadRS)circle(key,c,r);
         CALayer *icon=iconLayer(key,b);if(!icon)continue;
         // Large, centered glyph; a lightweight letter chip provides the original input name.
-        CGFloat extent=r;
-        if(mode!=3&&(b==PadPlus||b==PadMinus))extent=MIN(r,CGRectGetHeight(pill(v,sel_registerName("pillRect:"),b))*.72);
-        CGFloat size=MAX(8,extent*(b==PadY?1.42:1.30));
-        icon.frame=CGRectMake(c.x-size/2,c.y-size/2,size,size);
-        CGFloat fs=MAX(7,extent*.33),h=fs*1.35,w=MAX(h,fs*(letter.length+0.5));
-        label.fontSize=fs;label.frame=CGRectMake(c.x+extent*.30-w/2,c.y+extent*.54-h/2,w,h);
+        CGFloat extent=glyphRadiusExtent(v,b,r);
+        icon.frame=centeredGlyphFrame(c,extent,b);
+        CGFloat fs=MAX(6,extent*.32),h=fs*1.35,w=MAX(h,fs*(letter.length+.65));
+        // Keep the input badge outside the centered glyph's visual space.
+        CGFloat bx=extent*.72,by=extent*.76;
+        if(mode!=3&&(b==PadPlus||b==PadMinus))bx=CGRectGetWidth(pill(v,sel_registerName("pillRect:"),b))*.30;
+        label.fontSize=fs;label.frame=CGRectMake(c.x+bx-w/2,c.y+by-h/2,w,h);
         label.backgroundColor=[UIColor colorWithWhite:.07 alpha:.9].CGColor;
         label.borderColor=[UIColor colorWithWhite:.78 alpha:.85].CGColor;
         label.borderWidth=.8;label.cornerRadius=h*.23;
@@ -281,8 +338,7 @@ static void decorate(UIView *v){
             if(!enabled){removeIcon(key);continue;}
             CALayer *icon=iconLayer(key,b);
             if(icon&&key.path){CGRect box=CGPathGetBoundingBox(key.path);
-                CGFloat size=MIN(box.size.width,box.size.height)*.68;
-                icon.frame=CGRectMake(CGRectGetMidX(box)-size/2,CGRectGetMidY(box)-size/2,size,size);
+                icon.frame=centeredGlyphFrame(CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box)),MIN(box.size.width,box.size.height)*.5,b);
             }
         }
         // Only suppress built-in glyph siblings when the exact known interleaved structure matches.
@@ -329,6 +385,10 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
             int b=n.intValue;UIButton *grip=[UIButton buttonWithType:UIButtonTypeSystem];grip.tag=b;
             [grip setTitle:controlName(b) forState:UIControlStateNormal];
             grip.accessibilityLabel=controlName(b);
+            if(b==PadDpad){
+                [grip setTitle:@"" forState:UIControlStateNormal];
+                for(int dir=PadLeft;dir<=PadDown;dir++){UIImageView *iv=[[UIImageView alloc]initWithImage:symbolImage(dir)];iv.tag=800+dir;iv.contentMode=UIViewContentModeScaleAspectFit;iv.userInteractionEnabled=NO;[grip addSubview:iv];}
+            }
             UIImage *glyph=symbolImage(b);
             if(glyph){UIImageView *iv=[[UIImageView alloc]initWithImage:glyph];iv.tag=701;iv.contentMode=UIViewContentModeScaleAspectFit;iv.userInteractionEnabled=NO;[grip addSubview:iv];[grip setTitle:@"" forState:UIControlStateNormal];
                 UILabel *badge=[UILabel new];badge.tag=702;badge.text=controlName(b);badge.textColor=UIColor.whiteColor;badge.textAlignment=NSTextAlignmentCenter;badge.userInteractionEnabled=NO;[grip addSubview:badge];}[grip setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -404,8 +464,26 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
         grip.layer.borderWidth=b==_selected?2:1;
         grip.backgroundColor=[UIColor colorWithWhite:.25 alpha:MAX(.25,opacityFor(_draft,b))];
         grip.titleLabel.font=[UIFont systemFontOfSize:clamp(r*.55,8,15) weight:UIFontWeightBold];
-        UIView *iv=[grip viewWithTag:701];if(iv){CGFloat sz=r*1.4;iv.frame=CGRectMake(r-sz/2,r-sz/2,sz,sz);}
-        UILabel *badge=(UILabel*)[grip viewWithTag:702];if(badge){badge.font=[UIFont systemFontOfSize:clamp(r*.31,7,12) weight:UIFontWeightSemibold];badge.frame=CGRectMake(r*.8,r*1.43,r*1.0,r*.43);}
+        UIView *iv=[grip viewWithTag:701];if(iv){
+            CGFloat extent=r;
+            if(layoutMode(_pad)!=3&&(b==PadPlus||b==PadMinus))
+                extent=MIN(r,CGRectGetHeight(pill(_pad,sel_registerName("pillRect:"),b))*.5*factor);
+            iv.frame=centeredGlyphFrame(CGPointMake(r,r),extent,b);
+        }
+        UILabel *badge=(UILabel*)[grip viewWithTag:702];if(badge){
+            CGFloat fs=clamp(r*.32,6,12),h=fs*1.35,w=MAX(h,fs*(controlName(b).length+.65));
+            badge.font=[UIFont systemFontOfSize:fs weight:UIFontWeightSemibold];
+            badge.frame=CGRectMake(r*1.72-w/2,r*1.76-h/2,w,h);
+            badge.clipsToBounds=YES;badge.layer.cornerRadius=h*.23;
+            badge.backgroundColor=[UIColor colorWithWhite:.07 alpha:.9];
+            badge.layer.borderColor=[UIColor colorWithWhite:.78 alpha:.85].CGColor;badge.layer.borderWidth=.65;
+        }
+        if(b==PadDpad)for(int dir=PadLeft;dir<=PadDown;dir++){
+            CGPoint c=CGPointMake(r,r);
+            if(dir==PadLeft)c.x-=r*.56;else if(dir==PadRight)c.x+=r*.56;
+            else if(dir==PadUp)c.y-=r*.56;else c.y+=r*.56;
+            [grip viewWithTag:800+dir].frame=centeredGlyphFrame(c,r*.39,dir);
+        }
     }
     _sizeLabel.text=[NSString stringWithFormat:@"Size %d%%",(int)round(scaleFor(_draft,_selected)*100)];
     _opacityLabel.text=[NSString stringWithFormat:@"Opacity %d%%",(int)round(opacityFor(_draft,_selected)*100)];
@@ -493,6 +571,6 @@ static void install(unsigned retries){
     }
     HOOK("layoutSubviews",layout,oldLayout);
 #undef HOOK
-    installed=YES;NSLog(@"[Hyrule Unbound] controller icon editor v4 loaded; DM_DS_SKIN=0 required");
+    installed=YES;NSLog(@"[Hyrule Unbound] controller optical icon editor v5 loaded; DM_DS_SKIN=0 required");
 }
 __attribute__((constructor)) static void start(void){dispatch_async(dispatch_get_main_queue(),^{install(120);});}
