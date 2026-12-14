@@ -467,7 +467,7 @@ static UIButton *editorButton(NSString *s,id target,SEL sel){
         UIView *iv=[grip viewWithTag:701];if(iv){
             CGFloat extent=r;
             if(layoutMode(_pad)!=3&&(b==PadPlus||b==PadMinus))
-                extent=MIN(r,CGRectGetHeight(pill(_pad,sel_registerName("pillRect:"),b))*.5*factor);
+                extent=MIN(r,CGRectGetHeight(oldPill(_pad,sel_registerName("pillRect:"),b))*.5*scaleFor(_draft,b)*factor);
             iv.frame=centeredGlyphFrame(CGPointMake(r,r),extent,b);
         }
         UILabel *badge=(UILabel*)[grip viewWithTag:702];if(badge){
